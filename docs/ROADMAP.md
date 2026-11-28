@@ -1,6 +1,6 @@
 # Roadmap
 
-See the [LiveMix stabilization plan](PLANO-ESTABILIZACAO.md) for acceptance criteria and [Contributing](../CONTRIBUTING.md) for test instructions.
+See the [LiveMix stabilization plan](PLANO-ESTABILIZACAO.md) for acceptance criteria and the [Testing guide](TESTING.md) for how to run each test and what to report.
 
 | Priority | Open work | What a contribution can verify |
 | --- | --- | --- |

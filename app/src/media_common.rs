@@ -324,6 +324,34 @@ impl Recorder {
             nv12: (nv12, opts.size),
         }, worker)
     }
+    /// Starts a continuous replay recording (`Pieces`): one FFmpeg encoder that writes the
+    /// camera as consecutive files named `prefix` + piece number, in `dir`.
+    pub(crate) fn spawn_pieces(dir: std::path::PathBuf, prefix: String, pieces: Arc<Pieces>, opts: RecOpts)
+        -> (Recorder, std::thread::JoinHandle<()>)
+    {
+        // Room for the pictures and for the audio-only frames of a capture-thread camera.
+        let (tx, rx) = sync_channel(RECORD_QUEUE_FRAMES * 2);
+        let error = Arc::new(Mutex::new(String::new()));
+        let encoder = Arc::new(Mutex::new("Waiting for first frame".into()));
+        let path = dir.join(piece_name(&prefix, 0)).to_string_lossy().into_owned();
+        let (failed, status) = (error.clone(), Arc::clone(&encoder));
+        let worker = std::thread::spawn(move || {
+            let plan = crate::ffmpeg_media::PiecePlan { dir, prefix, pieces };
+            if let Err(message) = crate::ffmpeg_media::record_pieces(&plan, rx, &status, opts) {
+                *failed.lock().unwrap() = message;
+            }
+        });
+        let interval = Duration::from_secs_f64(1.0 / f64::from(if opts.fps.is_finite() { opts.fps.max(1.0) } else { 30.0 }));
+        // Pictures go to FFmpeg as RGBA frames; the Windows GPU and NV12 routes do not apply.
+        (Recorder { tx, path, error, encoder, dropped: AtomicU64::new(0), lost_audio: Mutex::default(), replay_index: None,
+            direct_pace: Mutex::new((None, interval)),
+            #[cfg(windows)]
+            gpu: Arc::new(AtomicBool::new(false)),
+            #[cfg(windows)]
+            nv12: (Arc::new(AtomicBool::new(false)), opts.size),
+        }, worker)
+    }
+
     pub fn push_audio(&self, rgba: Vec<u8>, w: usize, h: usize, captured_at: Instant, audio: crate::audio::Packet) {
         self.enqueue(RecFrame { pixels: Arc::new(rgba), w, h, captured_at, timeline_origin: None, bgra: false, audio,
             #[cfg(windows)]
@@ -439,6 +467,146 @@ impl Recorder {
 
 /// Frames each recording may queue ahead of its encoder (original MFFramePool size 5).
 pub(crate) const RECORD_QUEUE_FRAMES: usize = 5;
+
+/// A continuous Replay recording: one FFmpeg encoder writes a camera as a series of files
+/// ("pieces") that are all the same number of frames long, so the encoder session lives for
+/// the whole recording instead of being closed and reopened every few seconds. Piece `k` holds
+/// the slots `k * frames .. (k + 1) * frames` of the shared timeline that starts at `origin`
+/// (one slot per project frame), so every camera cuts at the same instants.
+pub(crate) struct Pieces {
+    /// Frames in each piece.
+    pub(crate) frames: u64,
+    /// Frames between keyframes; a divisor of `frames`.
+    pub(crate) keyframes: u64,
+    /// Instant of slot 0, shared by every camera of the recording.
+    pub(crate) origin: Instant,
+    rate: (u32, u32),
+    state: Mutex<PieceState>,
+}
+
+#[derive(Default)]
+struct PieceState {
+    /// First piece the encoder wrote.
+    first: Option<u64>,
+    /// Highest piece FFmpeg has finished writing.
+    closed: Option<u64>,
+    /// The encoder ended; no more pieces will close.
+    done: bool,
+    /// Frame positions (when it was captured, milliseconds in the piece's file) of each piece.
+    indexes: std::collections::HashMap<u64, ReplayIndex>,
+}
+
+/// What became of a piece, from the replay engine's point of view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PieceStatus {
+    /// Being written, or not started yet.
+    Open,
+    /// Written and closed.
+    Closed,
+    /// The encoder never wrote it (it started later, or ended before).
+    Absent,
+}
+
+impl Pieces {
+    /// Frames per piece and between keyframes for a project frame rate: about four seconds
+    /// per piece and a keyframe about every quarter second, on a divisor of the piece length.
+    pub(crate) fn plan(fps: f32) -> (u64, u64) {
+        let (n, d) = rate_fraction(fps);
+        let frames = ((4.0 * f64::from(n) / f64::from(d)).round() as u64).max(1);
+        let wanted = f64::from(n) / f64::from(d) / 4.0;
+        let keyframes = (1..=frames).filter(|k| frames % k == 0)
+            .min_by(|a, b| (*a as f64 - wanted).abs().total_cmp(&(*b as f64 - wanted).abs())).unwrap_or(1);
+        (frames, keyframes)
+    }
+
+    pub(crate) fn new(origin: Instant, fps: f32) -> Self {
+        let (frames, keyframes) = Self::plan(fps);
+        Self { frames, keyframes, origin, rate: rate_fraction(fps), state: Mutex::default() }
+    }
+
+    /// Milliseconds from the origin to the start of piece `piece`.
+    pub(crate) fn offset_ms(&self, piece: u64) -> u64 {
+        let (n, d) = self.rate;
+        (u128::from(piece) * u128::from(self.frames) * 1000 * u128::from(d) / u128::from(n)) as u64
+    }
+
+    /// The instant piece `piece` starts.
+    pub(crate) fn instant(&self, piece: u64) -> Instant {
+        let (n, d) = self.rate;
+        self.origin + Duration::from_nanos((u128::from(piece) * u128::from(self.frames)
+            * 1_000_000_000 * u128::from(d) / u128::from(n)) as u64)
+    }
+
+    /// The slot of a picture captured at `at`: one slot per project frame from the origin.
+    pub(crate) fn slot(&self, at: Instant) -> u64 {
+        let (n, d) = self.rate;
+        (at.saturating_duration_since(self.origin).as_secs_f64() * f64::from(n) / f64::from(d)).round() as u64
+    }
+
+    /// Milliseconds into its file of slot `slot` (the file starts at its piece's first slot).
+    pub(crate) fn media_ms(&self, slot: u64) -> u64 {
+        let (n, d) = self.rate;
+        (u128::from(slot % self.frames) * 1000 * u128::from(d) / u128::from(n)) as u64
+    }
+
+    /// Frame positions of a piece; created when first asked for.
+    pub(crate) fn index(&self, piece: u64) -> ReplayIndex {
+        self.state.lock().unwrap().indexes.entry(piece).or_default().clone()
+    }
+
+    /// Forgets a piece's frame positions once the engine holds them.
+    pub(crate) fn release(&self, piece: u64) {
+        self.state.lock().unwrap().indexes.remove(&piece);
+    }
+
+    pub(crate) fn mark_first(&self, piece: u64) {
+        let mut state = self.state.lock().unwrap();
+        state.first = Some(state.first.map_or(piece, |first| first.min(piece)));
+    }
+
+    pub(crate) fn mark_closed(&self, piece: u64) {
+        let mut state = self.state.lock().unwrap();
+        state.closed = Some(state.closed.map_or(piece, |closed| closed.max(piece)));
+    }
+
+    /// The encoder ended; whatever it had not closed was never written.
+    pub(crate) fn finish(&self) {
+        self.state.lock().unwrap().done = true;
+    }
+
+    pub(crate) fn started(&self) -> bool {
+        self.state.lock().unwrap().first.is_some()
+    }
+
+    pub(crate) fn status(&self, piece: u64) -> PieceStatus {
+        let state = self.state.lock().unwrap();
+        if state.first.is_some_and(|first| first > piece) { return PieceStatus::Absent; }
+        if state.closed.is_some_and(|closed| closed >= piece) { return PieceStatus::Closed; }
+        if state.done { PieceStatus::Absent } else { PieceStatus::Open }
+    }
+}
+
+/// Waits until piece `piece` is closed, so the engine can read its file. `Ok(false)` when the
+/// encoder never wrote it. Gives up on an encoder that has not started after `start_grace`,
+/// and on one that never closes the piece after two minutes.
+pub(crate) fn wait_for_piece(pieces: &Pieces, piece: u64, since: Instant, start_grace: Duration) -> Result<bool, String> {
+    loop {
+        match pieces.status(piece) {
+            PieceStatus::Closed => return Ok(true),
+            PieceStatus::Absent => return Ok(false),
+            PieceStatus::Open => {}
+        }
+        let waited = since.elapsed();
+        if !pieces.started() && waited > start_grace { return Ok(false); }
+        if waited > Duration::from_secs(120) { return Err("The encoder did not finish this segment".into()); }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+/// File name of piece `piece` of a camera's continuous recording.
+pub(crate) fn piece_name(prefix: &str, piece: u64) -> String {
+    format!("{prefix}{piece:05}.fmp4.mp4")
+}
 
 /// Recording "AudioBitRate" default, Kbps (`kh::get_k` @0xe42bc). The Windows AAC encoder gets
 /// at most 192 of it (`ka::.ctor` @0xe29e4).

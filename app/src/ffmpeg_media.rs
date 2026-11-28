@@ -349,6 +349,183 @@ pub(crate) fn record(path: &str, rx: Receiver<RecFrame>, status: &Mutex<String>,
     write_result.map_err(|err| format!("Could not send recording frames to FFmpeg {encoder}: {err}"))
 }
 
+/// Where and how a continuous replay recording writes its pieces.
+pub(crate) struct PiecePlan {
+    pub(crate) dir: std::path::PathBuf,
+    /// File name before the piece number.
+    pub(crate) prefix: String,
+    pub(crate) pieces: Arc<crate::media_common::Pieces>,
+}
+
+enum RunEnd {
+    /// The queue closed: the recording is over.
+    Finished,
+    /// A long gap in the pictures: the next run starts a new encoder at a later piece.
+    Restart,
+}
+
+/// Records one camera with a single FFmpeg encoder that cuts its output into pieces of equal
+/// length (`Pieces`), instead of starting a new encoder for every segment. Pieces are
+/// fragmented MP4, readable while they are written. Frames that never arrive repeat the last
+/// picture, so the piece boundaries stay on the shared timeline and each piece closes on time.
+pub(crate) fn record_pieces(plan: &PiecePlan, rx: Receiver<RecFrame>, status: &Mutex<String>, opts: RecOpts) -> Result<(), String> {
+    struct Finish<'a>(&'a crate::media_common::Pieces);
+    impl Drop for Finish<'_> {
+        fn drop(&mut self) { self.0.finish(); }
+    }
+    let _finish = Finish(&plan.pieces);
+    let mut early_audio = Vec::new();
+    let mut carry: Option<RecFrame> = None;
+    loop {
+        let first = match carry.take() {
+            Some(frame) => frame,
+            // Audio-only frames before the first picture are kept for it.
+            None => loop {
+                let Ok(frame) = rx.recv() else { return Ok(()) };
+                if frame.w > 0 && frame.h > 0 { break frame; }
+                early_audio.extend(frame.audio.iter().copied());
+            },
+        };
+        match record_run(plan, &rx, status, opts, first, std::mem::take(&mut early_audio), &mut carry)? {
+            RunEnd::Finished => return Ok(()),
+            RunEnd::Restart => {}
+        }
+    }
+}
+
+fn record_run(plan: &PiecePlan, rx: &Receiver<RecFrame>, status: &Mutex<String>, opts: RecOpts, first: RecFrame,
+    early_audio: Vec<crate::audio::Stereo>, carry: &mut Option<RecFrame>) -> Result<RunEnd, String>
+{
+    let pieces = &plan.pieces;
+    let profile = opts.format.ffmpeg_profile();
+    let (n, d) = rate_fraction(opts.fps);
+    let size = opts.size.unwrap_or((first.w as u32, first.h as u32));
+    let bitrate = format!("{}M", opts.mbps.clamp(1, 100));
+    let hardware_requested = opts.hw && matches!(profile.video, "libx264" | "libx265");
+    let encoder = if hardware_requested {
+        crate::stream::hardware_encoder(profile.video == "libx265", [size.0, size.1], (n, d),
+            &["-b:v", &bitrate], || false).unwrap_or(profile.video)
+    } else { profile.video };
+    // The first picture's slot decides which piece the encoder starts in. The piece's earlier
+    // slots repeat that picture, so the file begins on the piece's boundary.
+    let first_slot = pieces.slot(first.captured_at);
+    let first_piece = first_slot / pieces.frames;
+    let pad = first_slot - first_piece * pieces.frames;
+    let mut cmd = crate::stream::command();
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "matroska", "-i", "pipe:0",
+        "-map", "0:v:0", "-vf", &format!("scale={}:{}", size.0, size.1), "-pix_fmt", profile.pixel, "-c:v", encoder]);
+    if profile.bitrate { cmd.args(["-b:v", &bitrate]); }
+    if opts.audio {
+        cmd.args(["-map", "0:a:0", "-c:a", profile.audio]);
+        if !profile.audio.starts_with("pcm") { cmd.args(["-b:a", "192k"]); }
+    } else { cmd.arg("-an"); }
+    crate::stream::hardware_only(&mut cmd, encoder);
+    if encoder == profile.video {
+        cmd.args(["-preset", "ultrafast", "-tune", "zerolatency"]);
+    }
+    if profile.video == "libx265" { cmd.args(["-tag:v", "hvc1"]); }
+    // Keyframes every `keyframes` frames and a cut every `frames` frames: a cut falls on the
+    // keyframe whose time is within half a frame of the piece length times the piece count.
+    let frame_seconds = f64::from(d) / f64::from(n);
+    cmd.args(["-bf", "0", "-force_key_frames", &format!("expr:eq(mod(n,{}),0)", pieces.keyframes),
+        "-f", "segment", "-segment_time", &format!("{:.6}", pieces.frames as f64 * frame_seconds),
+        "-segment_time_delta", &format!("{:.6}", frame_seconds / 2.0),
+        "-segment_start_number", &first_piece.to_string(),
+        "-segment_format", "mp4",
+        "-segment_format_options", "movflags=+empty_moov+default_base_moof+frag_keyframe:frag_duration=250000:flush_packets=1",
+        "-reset_timestamps", "1", "-segment_list", "pipe:1", "-segment_list_type", "csv"]);
+    let mut child = cmd.arg(plan.dir.join(format!("{}%05d.fmp4.mp4", plan.prefix)))
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+        .map_err(|e| format!("Could not start FFmpeg: {e}"))?;
+    let stderr = child.stderr.take().unwrap();
+    let errors = std::thread::spawn(move || {
+        BufReader::new(stderr).lines().map_while(Result::ok)
+            .filter(|line| !line.trim().is_empty()).last().unwrap_or_default()
+    });
+    // FFmpeg lists a piece when it has finished writing it.
+    let listing = child.stdout.take().unwrap();
+    let closer = {
+        let (pieces, prefix) = (Arc::clone(pieces), plan.prefix.clone());
+        std::thread::spawn(move || {
+            for line in BufReader::new(listing).lines().map_while(Result::ok) {
+                let name = line.split(',').next().unwrap_or_default();
+                let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+                if let Some(piece) = name.strip_prefix(prefix.as_str()).and_then(|rest| rest.strip_suffix(".fmp4.mp4"))
+                    .and_then(|number| number.parse::<u64>().ok())
+                {
+                    pieces.mark_closed(piece);
+                }
+            }
+        })
+    };
+    pieces.mark_first(first_piece);
+    *status.lock().unwrap() = if hardware_requested && encoder == profile.video {
+        format!("FFmpeg · {encoder} · hardware unavailable for this format · continuous")
+    } else { format!("FFmpeg · {encoder} · continuous") };
+    // A gap longer than this restarts the encoder instead of repeating a picture that long.
+    let longest_gap = u64::from(n / d).max(1) * 30;
+    let write_result = (|| {
+        let dimensions = (first.w, first.h, first.bgra);
+        let mut pipe = crate::audio::AvPipe::new(child.stdin.take().unwrap(), first.w as u32, first.h as u32, n, d)?;
+        pipe.queue_audio(&early_audio);
+        // `next` is the slot the next picture takes, counted from the shared origin.
+        let mut next = first_piece * pieces.frames;
+        let mut previous: Option<Arc<Vec<u8>>> = None;
+        for frame in std::iter::once(first).chain(std::iter::from_fn(|| rx.recv().ok())) {
+            if frame.w == 0 || frame.h == 0 {
+                // A capture thread sends the pictures and the update loop only the audio. That
+                // audio is also this encoder's clock when the pictures stop.
+                pipe.queue_audio(&frame.audio);
+                if let Some(previous) = &previous {
+                    let due = pieces.slot(frame.captured_at).saturating_sub(1);
+                    while next < due {
+                        pipe.frame(previous, &[])?;
+                        next += 1;
+                    }
+                }
+                continue;
+            }
+            if (frame.w, frame.h, frame.bgra) != dimensions { continue; }
+            let slot = pieces.slot(frame.captured_at).max(if previous.is_none() { first_slot } else { 0 });
+            // A late frame's audio also covers the repeated pictures written before it.
+            pipe.queue_audio(&frame.audio);
+            if slot < next && previous.is_some() { continue; }
+            if slot.saturating_sub(next) > longest_gap && previous.is_some() {
+                *carry = Some(frame);
+                return Ok::<RunEnd, std::io::Error>(RunEnd::Restart);
+            }
+            let captured_at = frame.captured_at;
+            let mut pixels = frame.pixels;
+            if !frame.bgra {
+                for pixel in Arc::make_mut(&mut pixels).chunks_exact_mut(4) { pixel.swap(0, 2); }
+            }
+            if previous.is_none() {
+                for _ in 0..pad {
+                    pipe.frame(&pixels, &[])?;
+                    next += 1;
+                }
+            } else if let Some(previous) = &previous {
+                while next < slot {
+                    pipe.frame(previous, &[])?;
+                    next += 1;
+                }
+            }
+            pipe.frame(&pixels, &[])?;
+            pieces.index(next / pieces.frames).lock().unwrap().push((captured_at, pieces.media_ms(next)));
+            next += 1;
+            previous = Some(pixels);
+        }
+        Ok(RunEnd::Finished)
+    })();
+    let exit = child.wait().map_err(|e| e.to_string())?;
+    let _ = closer.join();
+    let detail = errors.join().unwrap_or_default();
+    if !exit.success() {
+        return Err(format!("FFmpeg {encoder} exited with {exit}. {detail}"));
+    }
+    write_result.map_err(|err| format!("Could not send recording frames to FFmpeg {encoder}: {err}"))
+}
+
 #[cfg(test)]
 #[test]
 #[ignore = "requires FFmpeg and FFprobe"]
@@ -478,4 +655,82 @@ fn high_resolution_ffmpeg_plays_and_seeks_with_d3d11va() {
     let _ = std::fs::remove_file(path);
     assert!(decoder.starts_with("FFmpeg · D3D11VA"), "{decoder} / {}", shared.status.lock().unwrap());
     assert_eq!(shared.pos_ms.load(Relaxed), 1000);
+}
+
+/// Frame times (seconds) and keyframe flags of a file's video, from FFprobe.
+#[cfg(test)]
+fn probe_video_frames(path: &std::path::Path) -> Vec<(f64, bool)> {
+    let probe = crate::audio::ffprobe_command().args(["-v", "error", "-select_streams", "v:0", "-show_entries",
+        "packet=pts_time,flags", "-of", "csv=p=0"]).arg(path).output().unwrap();
+    assert!(probe.status.success(), "{}", String::from_utf8_lossy(&probe.stderr));
+    let mut frames: Vec<_> = String::from_utf8(probe.stdout).unwrap().lines().filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let (time, flags) = line.split_once(',').unwrap();
+            (time.parse::<f64>().unwrap(), flags.starts_with('K'))
+        }).collect();
+    frames.sort_by(|a, b| a.0.total_cmp(&b.0));
+    frames
+}
+
+#[cfg(test)]
+#[test]
+fn continuous_recording_cuts_equal_pieces_from_one_encoder() {
+    use crate::media_common::{piece_name, Pieces, Recorder, PieceStatus};
+    let folder = std::env::temp_dir().join(format!("livemix-pieces-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let origin = std::time::Instant::now();
+    let pieces = Arc::new(Pieces::new(origin, 25.0));
+    assert_eq!((pieces.frames, pieces.keyframes), (100, 5));
+    let (recorder, worker) = Recorder::spawn_pieces(folder.clone(), "cam-p".into(), Arc::clone(&pieces),
+        RecOpts { hw: false, size: Some((320, 180)), fps: 25.0, audio: true, ..RecOpts::default() });
+    // The camera starts in the middle of piece 0 (slot 30), skips slots 120..130 and ends in
+    // piece 2 at slot 250.
+    for slot in (30..=250u64).filter(|slot| !(120..130).contains(slot)) {
+        let at = origin + Duration::from_millis(slot * 40);
+        // A blocking send: the queue is only for a real-time source, and this one is not.
+        recorder.tx.send(RecFrame { pixels: Arc::new([(slot % 200) as u8, 40, 90, 255].repeat(320 * 180)), w: 320, h: 180,
+            captured_at: at, timeline_origin: None, bgra: false, audio: crate::audio::test_tone(1920),
+            #[cfg(windows)]
+            surface: None,
+            #[cfg(windows)]
+            nv12: false }).unwrap();
+    }
+    let error = recorder.error.clone();
+    drop(recorder);
+    worker.join().unwrap();
+    assert!(error.lock().unwrap().is_empty(), "{}", error.lock().unwrap());
+    for piece in 0..3 {
+        assert_eq!(pieces.status(piece), PieceStatus::Closed, "piece {piece}");
+    }
+    assert_eq!(pieces.status(3), PieceStatus::Absent);
+    let mut files = std::fs::read_dir(&folder).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
+    files.sort();
+    assert_eq!(files, (0..3).map(|piece| piece_name("cam-p", piece)).collect::<Vec<_>>());
+    for (piece, expected) in [(0u64, 100usize), (1, 100), (2, 51)] {
+        let path = folder.join(piece_name("cam-p", piece));
+        let frames = probe_video_frames(&path);
+        // Every piece starts on a keyframe, has the frames of its slots and keyframes every 5.
+        assert_eq!(frames.len(), expected, "piece {piece}");
+        assert!(frames[0].1, "piece {piece} does not start on a keyframe");
+        let keys = frames.iter().enumerate().filter(|(_, frame)| frame.1).map(|(index, _)| index).collect::<Vec<_>>();
+        assert!(keys.windows(2).all(|pair| pair[1] - pair[0] == 5), "piece {piece}: keyframes at {keys:?}");
+        // The index says where each recorded picture is in its file.
+        let index = pieces.index(piece);
+        let index = index.lock().unwrap();
+        let first = frames[0].0;
+        assert!(!index.is_empty());
+        for (at, media_ms) in index.iter() {
+            let slot = (at.duration_since(origin).as_millis() as u64 + 20) / 40;
+            let position = (slot % 100) as usize;
+            assert_eq!(*media_ms, position as u64 * 40, "piece {piece} slot {slot}");
+            // The first piece of an encoder run carries the AAC encoder delay (21 ms) after its first frame.
+            let tolerance = if piece == 0 { 0.03 } else { 0.002 };
+            assert!((frames[position].0 - first - position as f64 * 0.04).abs() < tolerance, "piece {piece} frame {position}: {}", frames[position].0);
+        }
+    }
+    // Piece 0 starts at slot 0 with the first picture repeated until the camera's first frame.
+    assert_eq!(pieces.index(0).lock().unwrap().len(), 70);
+    assert_eq!(pieces.index(1).lock().unwrap().len(), 90);
+    assert_eq!(pieces.index(2).lock().unwrap().len(), 51);
+    std::fs::remove_dir_all(folder).unwrap();
 }

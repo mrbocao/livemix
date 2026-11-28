@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Testing: `livemix --report` prints the version, OS, FFmpeg build, encoders, protocols and graphics adapters for a bug or hardware report. `livemix --selftest <folder>` checks FFmpeg, FFprobe, x264, AAC and RTMP and round-trips a generated clip, writes `selftest.txt` and exits with 1 when a required check fails. New [Testing guide](docs/TESTING.md), [Architecture](docs/ARCHITECTURE.md) and [Security policy](SECURITY.md); a weekly toolchain workflow and a non-blocking formatting and lint job.
+- Replay with **Play MP4 while recording (FFmpeg)** now keeps one FFmpeg encoder per camera running for the whole recording. The encoder writes its output as consecutive pieces of about four seconds (`-p00000.fmp4.mp4`, `-p00001`…) cut on the same keyframes for every camera, and the Replay engine takes each piece as a segment when it closes, instead of closing every camera's encoder and opening a new one every four seconds. With a hardware encoder this removes the overlap that opened up to twice as many encoder sessions as cameras, so eight cameras stay within the session limit of NVENC and similar encoders. A camera whose pictures stop repeats its last picture so its pieces keep closing, and a gap of 30 seconds restarts its encoder. An FFmpeg failure, a switch to software encoding or stopping the recording ends the encoders as before. Recordings with an angle recorded as original OMT video, and recordings without the option, keep one encoder per segment. The first piece of a recording carries the AAC encoder delay (about 21 ms) after its first frame; later pieces no longer do.
+
 ## 0.0.1-alpha.2 - 2026-11-20
 
 - Documentation: new screenshots of the Replay controller, the Teleprompter and the live timing tower in the README, the project page and the operator guide. `LIVEMIX_OPEN=teleprompter` with `--screenshot` renders the Teleprompter scene.

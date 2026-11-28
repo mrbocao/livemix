@@ -457,8 +457,14 @@ impl App {
                     let _ = std::fs::remove_file(file);
                     let error = track.error.lock().unwrap();
                     retry_in_software |= segment.hardware_encoding && track.encoded && !error.is_empty();
-                    self.s.replay_status = if error.is_empty() { format!("Camera {} failed to record", track.angle + 1) }
-                        else { format!("Camera {}: {error}", track.angle + 1) };
+                    // A continuous encoder that started after this piece, or ended before it, simply
+                    // has no recording here.
+                    let never_written = error.is_empty()
+                        && track.absent.as_ref().is_some_and(|absent| absent.load(std::sync::atomic::Ordering::Acquire));
+                    if !never_written {
+                        self.s.replay_status = if error.is_empty() { format!("Camera {} failed to record", track.angle + 1) }
+                            else { format!("Camera {}: {error}", track.angle + 1) };
+                    }
                 }
             }
             // Report cameras that skipped frames in this segment, like the original's per-camera
@@ -757,23 +763,69 @@ impl App {
             self.s.replay_arm = false;
             self.s.replay_status = "Multicamera replay requires offscreen capture".into();
         }
+        // A continuous recording keeps its encoders running. It stops them when recording ends,
+        // when an encoder fails (not in its first second, so a failing start cannot loop) or when
+        // Replay moves to software encoding. Otherwise it hands each piece that ends to finalization.
+        let continuous_live = replay.continuous.is_some();
+        let continuous_failed = replay.continuous.as_ref().is_some_and(|batch| now - batch.started >= 1.0)
+            && replay.current.iter().any(|track| track.recording.is_some() && track.worker.is_finished());
         if !replay.current.is_empty() && (!self.s.replay_arm || (
             replay.finalizing.len() < 2
-                && (rotate_for_play || (replay.current_uses_hardware && replay.software_fallback)
-                    || (replay.current_uses_hardware && replay.current.iter().any(|track|
-                        track.recording.is_some() && track.worker.is_finished()))
-                    || now - replay.current[0].started >= replay::SEGMENT_MS as f64 / 1000.0)))
+                && ((replay.current_uses_hardware && replay.software_fallback) || continuous_failed
+                    || (!continuous_live
+                        && (rotate_for_play
+                            || (replay.current_uses_hardware && replay.current.iter().any(|track|
+                                track.recording.is_some() && track.worker.is_finished()))
+                            || now - replay.current[0].started >= replay::SEGMENT_MS as f64 / 1000.0)))))
         {
-            let start = replay.position(replay.current[0].started);
-            let origin = replay.current[0].origin;
+            let (start, origin) = match replay.continuous.take() {
+                Some(batch) => (batch.base + batch.schedule.offset_ms(batch.next), batch.schedule.instant(batch.next)),
+                None => (replay.position(replay.current[0].started), replay.current[0].origin),
+            };
             let tracks = replay.current.drain(..).map(|track| {
                 drop(track.direct);
-                let late = track.recording.as_ref().map_or(0, |recording| recording.recorder.dropped_frames());
+                let late = track.recording.as_ref()
+                    .map_or(0, |recording| recording.recorder.dropped_frames().saturating_sub(track.dropped));
                 FinalizingTrack { angle: track.angle, encoded: track.recording.is_some(), late, file: track.file, storage: track.storage,
-                    error: track.error, index: track.index, worker: track.worker }
+                    error: track.error, index: track.index, worker: track.worker, absent: None }
             }).collect();
-            replay.finalizing.push(FinalizingReplay { origin, start, end: position, tracks,
+            replay.finalizing.push(FinalizingReplay { origin, start, end: position.max(start), tracks,
                 hardware_encoding: replay.current_uses_hardware });
+        } else if let Some(batch) = replay.continuous.as_mut().filter(|_| !replay.current.is_empty()) {
+            // Piece `batch.next` ended: its encoders keep running into the next piece. A waiter
+            // per camera stands in for the encoder's own thread until FFmpeg has closed the file.
+            while now >= batch.time(batch.next + 1) && replay.finalizing.len() < 8 {
+                let piece = batch.next;
+                let start = batch.base + batch.schedule.offset_ms(piece);
+                let end = batch.base + batch.schedule.offset_ms(piece + 1);
+                let tracks = replay.current.iter_mut().filter_map(|track| {
+                    let (pieces, prefix) = track.pieces.clone()?;
+                    let error = Arc::new(Mutex::new(String::new()));
+                    let absent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let worker = {
+                        let (pieces, error, absent) = (Arc::clone(&pieces), Arc::clone(&error), Arc::clone(&absent));
+                        let since = Instant::now();
+                        std::thread::spawn(move || match media::wait_for_piece(&pieces, piece, since, std::time::Duration::from_secs(3)) {
+                            Ok(true) => {}
+                            Ok(false) => absent.store(true, std::sync::atomic::Ordering::Release),
+                            Err(message) => *error.lock().unwrap() = message,
+                        })
+                    };
+                    let dropped = track.recording.as_ref().map_or(0, |recording| recording.recorder.dropped_frames());
+                    let late = dropped.saturating_sub(std::mem::replace(&mut track.dropped, dropped));
+                    let finished = FinalizingTrack { angle: track.angle, encoded: true, late,
+                        file: std::mem::replace(&mut track.file, media::piece_name(&prefix, piece + 1)),
+                        storage: track.storage.clone(), error, index: track.index.replace(pieces.index(piece + 1)),
+                        worker, absent: Some(absent) };
+                    track.started = batch.time(piece + 1);
+                    track.origin = batch.schedule.instant(piece + 1);
+                    pieces.release(piece);
+                    Some(finished)
+                }).collect();
+                replay.finalizing.push(FinalizingReplay { origin: batch.schedule.instant(piece), start, end, tracks,
+                    hardware_encoding: replay.current_uses_hardware });
+                batch.next += 1;
+            }
         }
 
         if self.s.replay_arm && replay.clock.is_none() {
@@ -812,6 +864,11 @@ impl App {
             let origin = Instant::now();
             let mut seen = std::collections::HashSet::new();
             let mut unavailable = Vec::new();
+            // Playing MP4 while recording uses FFmpeg for every camera, so each camera keeps one
+            // encoder for the whole recording and writes it as pieces. Angles recorded as original
+            // OMT video still start a recorder per segment, so a recording that has one rotates.
+            let continuous = setup.fragmented_mp4 && matches!(options.format, media::RecordFormat::H264 | media::RecordFormat::Hevc)
+                && !self.s.replay_angles.into_iter().any(|source| replay_omt_source(&self.s, source).is_some());
             for (angle, source) in self.s.replay_angles.into_iter().enumerate() {
                 if source == MV_AUTO || !seen.insert(source) { continue; }
                 if source != SRC_OUTPUT && !self.s.input(source - 1).is_some_and(|input| !matches!(input.kind, Kind::Replay { .. })) { continue; }
@@ -828,12 +885,23 @@ impl App {
                     let path = storage.as_deref().unwrap_or(&folder).join(&file);
                     let (direct, error, index, worker) = omt::record_compressed(address.to_owned(), path, origin, true, true);
                     replay.current.push(ReplayTrack { recording: None, direct: Some(direct), started: now,
-                        error, index, origin, angle, file, storage, worker });
+                        error, index, origin, angle, file, storage, worker, pieces: None, dropped: 0 });
                     continue;
                 }
                 let route = OutputRoute { source, overlays: source == SRC_OUTPUT };
-                let (recorder, worker) = media::Recorder::spawn_writer_indexed(
-                    storage.as_deref().unwrap_or(&folder).join(&file).to_string_lossy().into_owned(), options, true);
+                let (mut file, mut pieces) = (file, None);
+                let (recorder, worker) = if continuous {
+                    let shared = Arc::new(media::Pieces::new(origin, fps));
+                    let prefix = format!("camera-{}-{stamp}-p", angle + 1);
+                    file = media::piece_name(&prefix, 0);
+                    let made = media::Recorder::spawn_pieces(storage.clone().unwrap_or_else(|| folder.clone()),
+                        prefix.clone(), Arc::clone(&shared), options);
+                    pieces = Some((shared, prefix));
+                    made
+                } else {
+                    media::Recorder::spawn_writer_indexed(
+                        storage.as_deref().unwrap_or(&folder).join(&file).to_string_lossy().into_owned(), options, true)
+                };
                 let recording = ComposedRecording { recorder: Arc::new(recorder), channel: 0,
                     route_override: Some(route), audio_override: match setup.audio {
                         0 => None,
@@ -841,9 +909,14 @@ impl App {
                         n => self.s.replay_angles.get(usize::from(n - 2)).copied().filter(|&source| source != MV_AUTO),
                     }, capture: replay_capture_input(&self.s, source, &replay.capture_failed), started: now };
                 let error = recording.recorder.error.clone();
-                let index = recording.recorder.replay_index.clone();
+                let index = pieces.as_ref().map(|(shared, _)| shared.index(0))
+                    .or_else(|| recording.recorder.replay_index.clone());
                 replay.current.push(ReplayTrack { recording: Some(recording), direct: None, started: now,
-                    error, index, origin, angle, file, storage, worker });
+                    error, index, origin, angle, file, storage, worker, pieces, dropped: 0 });
+            }
+            if continuous && !replay.current.is_empty() {
+                replay.continuous = Some(ContinuousBatch { started: now, base: replay.position(now),
+                    schedule: Arc::new(media::Pieces::new(origin, fps)), next: 0 });
             }
             if replay.current.is_empty() {
                 self.s.replay_arm = false;
@@ -970,7 +1043,7 @@ fn replay_keeps_recording_after_hardware_segment_fails() {
         tracks: vec![FinalizingTrack {
             angle: 0, encoded: true, late: 0, file: "failed.mp4".into(), storage: None,
             error: Arc::new(Mutex::new("Recording GPU failure (0x887A0005)".into())),
-            index: None, worker,
+            index: None, worker, absent: None,
         }],
     });
     app.update_replay(0.1);
@@ -1248,4 +1321,78 @@ fn replay_camera_with_picture_settings_is_composed_not_recorded_from_capture() {
     assert_eq!(replay_capture_input(&s, SRC_OUTPUT, &none), None);
     s.replay_setup.direct_capture = false;
     assert_eq!(replay_capture_input(&s, camera + 1, &none), None);
+}
+
+#[test]
+fn continuous_replay_keeps_one_encoder_while_segments_rotate() {
+    let mut app = App::new(None);
+    app.s.cfg = Settings::default();
+    app.s.cfg.hw_encoder = false;
+    app.s.replay_setup.fragmented_mp4 = true;
+    app.s.replay_setup.codec = "h264".into();
+    let folder = std::env::temp_dir().join(format!("livemix-continuous-test-{}", replay_stamp()));
+    app.s.replay_setup.folder = folder.to_string_lossy().into_owned();
+    app.s.replay_load = Some(true);
+    app.record_format = ([320, 180], 25.0);
+    app.update_replay(0.0);
+    app.s.replay_arm = true;
+    app.update_replay(0.0);
+    assert_eq!(app.replay.current.len(), 1);
+    assert!(app.replay.continuous.is_some(), "fragmented MP4 recording is continuous");
+    let recorder = Arc::clone(&app.replay.current[0].recording.as_ref().unwrap().recorder);
+    let origin = app.replay.current[0].origin;
+    let first_file = app.replay.current[0].file.clone();
+    assert!(first_file.ends_with("-p00000.fmp4.mp4"), "{first_file}");
+    // 9.2 seconds of pictures, 25 per second: pieces of 100 frames, so the third is still open.
+    for slot in 0..230u64 {
+        let at = origin + std::time::Duration::from_millis(slot * 40);
+        recorder.tx.send(media::RecFrame { pixels: Arc::new([(slot % 200) as u8, 90, 40, 255].repeat(320 * 180)), w: 320, h: 180,
+            captured_at: at, timeline_origin: None, bgra: false, audio: audio::test_tone(1920),
+            #[cfg(windows)]
+            surface: None,
+            #[cfg(windows)]
+            nv12: false }).unwrap();
+    }
+    // The engine's clock runs ahead of the camera by a little: the first two pieces have ended.
+    let deadline = Instant::now() + std::time::Duration::from_secs(20);
+    while app.replay.session.segments.len() < 2 && Instant::now() < deadline {
+        app.update_replay(8.5);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    let segments = &app.replay.session.segments;
+    assert_eq!(segments.len(), 2, "{}", app.s.replay_status);
+    assert_eq!((segments[0].start, segments[0].end, segments[1].start, segments[1].end), (0, 4000, 4000, 8000));
+    let names: Vec<_> = segments.iter().map(|segment| segment.files[0].clone().unwrap()).collect();
+    assert_ne!(names[0], names[1]);
+    assert_eq!(names[0], first_file);
+    assert!(names[1].ends_with("-p00001.fmp4.mp4"), "{}", names[1]);
+    // Every segment holds its 100 frames, and a time inside it maps to the same time in its file.
+    for segment in segments {
+        assert_eq!(segment.frames[0].len(), 100);
+        assert_eq!(segment.frames[0][0].media_ms, 0);
+        assert_eq!(segment.seek_time(0, segment.start + 2000), 2000);
+        assert_eq!(segment.show_time(0, 2000), segment.start + 2000);
+    }
+    // The same encoder is still recording the third piece: nothing was reopened.
+    assert!(!app.replay.current[0].worker.is_finished());
+    assert!(Arc::ptr_eq(&recorder, &app.replay.current[0].recording.as_ref().unwrap().recorder));
+    assert!(app.replay.current[0].file.ends_with("-p00002.fmp4.mp4"), "{}", app.replay.current[0].file);
+    assert_eq!(app.replay.current[0].origin, origin + std::time::Duration::from_secs(8));
+    // Stopping closes the open piece as a shorter last segment.
+    drop(recorder);
+    app.s.replay_arm = false;
+    let deadline = Instant::now() + std::time::Duration::from_secs(20);
+    while (app.replay.session.segments.len() < 3 || !app.replay.finalizing.is_empty()) && Instant::now() < deadline {
+        app.update_replay(9.3);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    let segments = &app.replay.session.segments;
+    assert_eq!(segments.len(), 3, "{}", app.s.replay_status);
+    assert_eq!((segments[2].start, segments[2].end), (8000, 9300));
+    // Slots 200..230 of the last, shorter piece.
+    assert_eq!(segments[2].frames[0].len(), 30);
+    for segment in segments {
+        assert!(segment.path(&folder, 0).is_some_and(|path| path.metadata().is_ok_and(|file| file.len() > 0)));
+    }
+    let _ = std::fs::remove_dir_all(folder);
 }

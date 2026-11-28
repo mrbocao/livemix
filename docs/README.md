@@ -18,7 +18,9 @@ Pick the guide that matches what you want to do.
 
 | I want to… | Read |
 | --- | --- |
-| Test on my hardware and report the result | [Contributing](../CONTRIBUTING.md) |
+| Test on my hardware and report the result | [Testing guide](TESTING.md), then [Contributing](../CONTRIBUTING.md) |
+| Understand how the pieces fit | [Architecture](ARCHITECTURE.md) |
+| Report a vulnerability | [Security policy](../SECURITY.md) |
 | See what is unfinished and what each test should check | [Roadmap](ROADMAP.md) |
 | Understand the source layout and the checks to run before a change | [Agent and developer guide](../AGENTS.md) |
 | Verify streaming with a local MediaMTX server | [Streaming integration test](SETUP.md#streaming-integration-test) |

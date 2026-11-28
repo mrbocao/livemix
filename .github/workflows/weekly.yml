@@ -1,0 +1,39 @@
+name: Weekly toolchain check
+
+# The ignored tests that need only FFmpeg, run weekly and by hand, so that a new FFmpeg release
+# that breaks decoding, encoding or Replay recording is noticed before a volunteer reports it.
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ffmpeg:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: app
+    steps:
+    - uses: actions/checkout@v6
+    - run: rustup default stable-x86_64-pc-windows-msvc
+    - name: Install FFmpeg
+      run: choco install ffmpeg --yes --no-progress
+    - run: cargo build --locked --release
+    - name: Self-test
+      run: ./target/release/livemix.exe --selftest target/selftest
+    - name: Ignored tests that need only FFmpeg
+      # Hardware, network runtime and fixture tests stay manual: see docs/TESTING.md.
+      run: |
+        cargo test --locked --release ffmpeg_media:: -- --ignored --skip d3d11va
+        cargo test --locked --release replay:: -- --ignored
+        cargo test --locked --release audio:: -- --ignored
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: weekly-selftest
+        path: app/target/selftest/selftest.txt
+        if-no-files-found: ignore

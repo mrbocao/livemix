@@ -35,6 +35,7 @@ mod scopes;
 mod stream;
 #[cfg(test)]
 mod livecheck;
+mod selftest;
 mod ndi;
 mod omt;
 mod omt_record;
@@ -91,6 +92,15 @@ fn main() -> eframe::Result<()> {
             Ok(text) => { print!("{text}"); std::process::exit(0); }
             Err(error) => { eprintln!("{error}"); std::process::exit(2); }
         }
+    }
+    if args.iter().any(|arg| arg == "--report") {
+        // livemix --report: version, OS, FFmpeg and adapters, to paste into a hardware report.
+        print!("{}", selftest::report());
+        std::process::exit(0);
+    }
+    if let Some(folder) = args.iter().position(|arg| arg == "--selftest").and_then(|at| args.get(at + 1)) {
+        // livemix --selftest <folder>: synthetic checks of the FFmpeg toolchain; exit code 1 on failure.
+        std::process::exit(selftest::run(std::path::Path::new(folder)));
     }
     let mut screenshot: Option<String> = None;
     let mut i = 1;
@@ -468,6 +478,11 @@ struct ReplayTrack {
     file: String,
     storage: Option<std::path::PathBuf>,
     worker: std::thread::JoinHandle<()>,
+    /// A continuous recording: the camera's pieces and the file name before the piece number.
+    /// `file`, `index`, `started` and `origin` then describe the piece being written.
+    pieces: Option<(Arc<media::Pieces>, String)>,
+    /// Frames the encoder's queue had dropped when the last piece was handed over.
+    dropped: u64,
 }
 
 impl ReplayTrack {
@@ -486,6 +501,29 @@ struct FinalizingTrack {
     error: Arc<Mutex<String>>,
     index: Option<media::ReplayIndex>,
     worker: std::thread::JoinHandle<()>,
+    /// Set when a continuous encoder never wrote this piece (it started later, or ended before).
+    absent: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// The schedule of a continuous recording: every camera's encoder cuts a new piece at the same
+/// instants, so the engine hands pieces to finalization on that schedule instead of restarting
+/// encoders.
+struct ContinuousBatch {
+    /// Application time of the recording's start.
+    started: f64,
+    /// Session position (milliseconds) of the start.
+    base: u64,
+    /// Piece length and origin shared by every camera.
+    schedule: Arc<media::Pieces>,
+    /// The piece being written; the ones before it are handed to finalization.
+    next: u64,
+}
+
+impl ContinuousBatch {
+    /// Application time at which piece `piece` starts.
+    fn time(&self, piece: u64) -> f64 {
+        self.started + self.schedule.offset_ms(piece) as f64 / 1000.0
+    }
 }
 
 struct FinalizingReplay {
@@ -554,6 +592,8 @@ struct ReplayCapture {
     current: Vec<ReplayTrack>,
     current_uses_hardware: bool,
     software_fallback: bool,
+    /// Set while the cameras record continuously (one encoder each, written as pieces).
+    continuous: Option<ContinuousBatch>,
     /// Inputs that sent no pictures to a capture-thread recording: their angles are composed
     /// and read back for the rest of the session.
     capture_failed: std::collections::HashSet<u32>,

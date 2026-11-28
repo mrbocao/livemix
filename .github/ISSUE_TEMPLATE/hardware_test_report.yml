@@ -34,6 +34,30 @@ body:
         - Other
     validations:
       required: true
+  - type: dropdown
+    id: outcome
+    attributes:
+      label: Did it work?
+      options:
+        - Yes, fully
+        - Partly
+        - No
+    validations:
+      required: true
+  - type: dropdown
+    id: layer
+    attributes:
+      label: Which test did you run?
+      description: See docs/TESTING.md
+      options:
+        - Self-test only (livemix --selftest)
+        - Ignored cargo tests (cargo test -- --ignored)
+        - MediaMTX streaming check
+        - 30-minute rehearsal
+        - Replay with several cameras
+        - Other manual test
+    validations:
+      required: true
   - type: textarea
     id: result
     attributes:
@@ -41,3 +65,11 @@ body:
       description: Project format, duration, dropped frames, A/V drift and whether reconnect worked
     validations:
       required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Output of livemix --report and --selftest
+      description: Paste it as is. Remove anything private.
+      render: text
+    validations:
+      required: false
