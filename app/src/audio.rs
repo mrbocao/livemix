@@ -56,6 +56,13 @@ pub struct Effects {
     /// Stereo balance, -1 fully left, 0 centre, +1 fully right (original's Pan knob).
     #[serde(default)]
     pub pan: f32,
+    /// Ducking: lower this input while `duck_source` is louder than `duck_threshold_db`.
+    pub duck_enabled: bool,
+    pub duck_source: Option<u32>,
+    pub duck_threshold_db: f32,
+    pub duck_depth_db: f32,
+    pub duck_attack_ms: f32,
+    pub duck_release_ms: f32,
 }
 
 fn read_direct_routes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<[Option<ChannelMatrix>; 4], D::Error> {
@@ -80,7 +87,9 @@ impl Default for Effects {
             dynamics_low: -45.0, dynamics_high: -12.0, dynamics_attack_ms: 10.0,
             eq_enabled: true, gate_enabled: true, compressor_enabled: true,
             hide_in_mixer: false, meter_pre_fader: false, gain_right_db: 0.0,
-            eq: [0.0; 10], gain_db: 0.0, delay_ms: 0.0, pan: 0.0 }
+            eq: [0.0; 10], gain_db: 0.0, delay_ms: 0.0, pan: 0.0,
+            duck_enabled: false, duck_source: None, duck_threshold_db: -35.0, duck_depth_db: 12.0,
+            duck_attack_ms: 30.0, duck_release_ms: 500.0 }
     }
 }
 
@@ -112,6 +121,11 @@ impl Effects {
         self.gain_right_db = self.gain_right_db.clamp(-24.0, 24.0);
         self.delay_ms = self.delay_ms.clamp(0.0, 1000.0);
         self.pan = self.pan.clamp(-1.0, 1.0);
+        let finite = |value: f32, default: f32| if value.is_finite() { value } else { default };
+        self.duck_threshold_db = finite(self.duck_threshold_db, -35.0).clamp(-80.0, 0.0);
+        self.duck_depth_db = finite(self.duck_depth_db, 12.0).clamp(0.0, 60.0);
+        self.duck_attack_ms = finite(self.duck_attack_ms, 30.0).clamp(1.0, 2000.0);
+        self.duck_release_ms = finite(self.duck_release_ms, 500.0).clamp(10.0, 10_000.0);
         self
     }
 }
@@ -127,6 +141,10 @@ pub struct Buffer {
     live_latency: i64,
     file_epoch: u64,
     live_resyncs: u64,
+    /// How fast the capture device's clock runs against ours, learnt from its deliveries.
+    drift: crate::master_audio::DriftEstimator,
+    /// CLAP plug-ins run on every block after the built-in effects.
+    plugins: Vec<Arc<crate::clap::PluginRun>>,
     extra_history: usize,
     /// Original channel frames aligned with the tail of the processed stereo buffer.
     raw: VecDeque<[i16; 16]>,
@@ -136,6 +154,23 @@ impl Buffer {
     pub fn diagnostics(&self) -> (usize, u64) {
         (self.data.len(), self.live_resyncs)
     }
+
+    /// The device clock's offset against ours in ppm, once a live device has been heard.
+    pub fn drift_ppm(&self) -> Option<f64> {
+        self.live_end.map(|_| self.drift.ppm())
+    }
+
+    /// The plug-ins this input's sound goes through, in order. Replacing the list drops the old
+    /// ones here, on the calling (interface) thread.
+    pub fn set_plugins(&mut self, plugins: Vec<Arc<crate::clap::PluginRun>>) {
+        self.plugins = plugins;
+    }
+
+    pub fn has_plugins(&self) -> bool { !self.plugins.is_empty() }
+
+    /// The newest sample held, for tests.
+    #[cfg(test)]
+    pub fn newest(&self) -> Option<Stereo> { self.data.back().copied() }
 
     pub fn set_effects(&mut self, effects: &Effects) {
         let mut processing = effects.clone();
@@ -170,12 +205,13 @@ impl Buffer {
     }
 
     fn append_stereo(&mut self, samples: impl IntoIterator<Item = Stereo>) {
-        if self.effects == Effects::default() && !self.chain.settling() {
+        if self.effects == Effects::default() && !self.chain.settling() && self.plugins.is_empty() {
             self.data.extend(samples);
         } else {
             self.scratch.clear();
             self.scratch.extend(samples.into_iter().flatten().map(|sample| f32::from(sample) / 32768.0));
             self.chain.process(&mut self.scratch, &self.effects);
+            crate::clap::run_chain(&self.plugins, &mut self.scratch);
             self.data.extend(self.scratch.chunks_exact(2).map(|pair| {
                 [(pair[0] * 32768.0).round() as i16, (pair[1] * 32768.0).round() as i16]
             }));
@@ -227,9 +263,14 @@ impl Buffer {
         if len == 0 { return; }
         let duration = sample_duration(len);
         let end = self.live_end.and_then(|previous| {
-            let predicted = previous + duration;
+            // Our prediction runs at the rate learnt so far: a device that is a steady 80 ppm
+            // slow is then followed smoothly and the correction below only handles what is left.
+            let follow = Duration::from_secs_f64(self.drift.feed_forward(len as f64).abs() / f64::from(RATE));
+            let predicted = if self.drift.ppm() >= 0.0 { previous + duration + follow }
+                else { (previous + duration).checked_sub(follow).unwrap_or(previous + duration) };
             let error = signed_frames(now, predicted);
             if error.abs() > 5760 { return None; }
+            self.drift.update(error as f64, len as f64);
             // Follow slow drift between the device and system clocks while
             // filtering out callback and network delivery jitter.
             let correction = (error / 64).clamp(-2, 2);
@@ -418,8 +459,17 @@ pub fn mix_delayed<'a>(inputs: impl IntoIterator<Item = (&'a crate::media::Share
 pub fn mix_routed<'a>(inputs: impl IntoIterator<Item = (&'a crate::media::Shared, bool, f32, f32, Option<&'a ChannelMatrix>)>,
     at: Instant, frames: usize) -> Packet
 {
+    mix_routed_with(inputs, at, frames, |_| {})
+}
+
+/// Like `mix_routed`, with `process` applied to the mix in floating point before it is rounded to
+/// 16 bits, so that a limiter sees the sum of the inputs and not a clipped one.
+pub fn mix_routed_with<'a>(inputs: impl IntoIterator<Item = (&'a crate::media::Shared, bool, f32, f32, Option<&'a ChannelMatrix>)>,
+    at: Instant, frames: usize, process: impl FnOnce(&mut [[f32; 2]])) -> Packet
+{
     let mut mixed = vec![[0.0f32; 2]; frames];
     mix_into(inputs, at, &mut mixed);
+    process(&mut mixed);
     mixed.into_iter().map(|[l, r]| [l.round() as i16, r.round() as i16]).collect()
 }
 
@@ -663,6 +713,8 @@ type MonitorSource = (Arc<crate::media::Shared>, bool, f32, f32, Option<ChannelM
 pub struct Monitor {
     _stream: cpal::Stream,
     pub sources: Arc<Mutex<Arc<[MonitorSource]>>>,
+    /// Master limiter for this output, `(ceiling dB, release ms)`; `None` leaves the sound alone.
+    pub limiter: Arc<Mutex<Option<(f32, f32)>>>,
     pub error: Arc<Mutex<Option<String>>>,
 }
 
@@ -686,20 +738,22 @@ impl Monitor {
         }).unwrap_or(default);
         let sources = Arc::default();
         let error = Arc::default();
+        let limiter = Arc::default();
         let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => monitor_stream::<f32>(&device, config.config(), &sources, &error),
-            cpal::SampleFormat::I16 => monitor_stream::<i16>(&device, config.config(), &sources, &error),
-            cpal::SampleFormat::I32 => monitor_stream::<i32>(&device, config.config(), &sources, &error),
-            cpal::SampleFormat::U16 => monitor_stream::<u16>(&device, config.config(), &sources, &error),
+            cpal::SampleFormat::F32 => monitor_stream::<f32>(&device, config.config(), &sources, &error, &limiter),
+            cpal::SampleFormat::I16 => monitor_stream::<i16>(&device, config.config(), &sources, &error, &limiter),
+            cpal::SampleFormat::I32 => monitor_stream::<i32>(&device, config.config(), &sources, &error, &limiter),
+            cpal::SampleFormat::U16 => monitor_stream::<u16>(&device, config.config(), &sources, &error, &limiter),
             _ => return Err("Unsupported audio output sample format".into()),
         }?;
         stream.play().map_err(|e| e.to_string())?;
-        Ok(Self { _stream: stream, sources, error })
+        Ok(Self { _stream: stream, sources, error, limiter })
     }
 }
 
 fn monitor_stream<T>(device: &cpal::Device, config: cpal::StreamConfig,
-    sources: &Arc<Mutex<Arc<[MonitorSource]>>>, error: &Arc<Mutex<Option<String>>>)
+    sources: &Arc<Mutex<Arc<[MonitorSource]>>>, error: &Arc<Mutex<Option<String>>>,
+    limiter_setting: &Arc<Mutex<Option<(f32, f32)>>>)
     -> Result<cpal::Stream, String>
 where
     T: cpal::SizedSample + cpal::FromSample<i16>,
@@ -709,6 +763,9 @@ where
     let error = error.clone();
     let channels = usize::from(config.channels);
     let rate = u64::from(config.sample_rate.0);
+    let limiter_setting = limiter_setting.clone();
+    let mut limiter: Option<crate::master_audio::Limiter> = None;
+    let mut limiter_values = None;
     let mut sources_snapshot = Arc::<[MonitorSource]>::default();
     let mut clock = MonitorClock::default();
     let mut mixed = Vec::new();
@@ -722,6 +779,13 @@ where
         }
         mixed.resize(frames, [0.0; 2]);
         mix_into(sources_snapshot.iter().map(|(source, file, gain, delay, matrix)| (&**source, *file, *gain, *delay, matrix.as_ref())), at, &mut mixed);
+        if let Ok(setting) = limiter_setting.try_lock() {
+            if *setting != limiter_values {
+                limiter_values = *setting;
+                limiter = limiter_values.map(|(ceiling, release)| crate::master_audio::Limiter::new(ceiling, release));
+            }
+        }
+        if let Some(limiter) = &mut limiter { limiter.process(&mut mixed); }
         packet.clear();
         packet.extend(mixed.iter().map(|[l, r]| [l.round() as i16, r.round() as i16]));
         for (i, frame) in data.chunks_exact_mut(channels).enumerate() {

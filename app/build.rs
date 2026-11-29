@@ -7,6 +7,12 @@ fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "windows" {
         embed_icon(&target_env);
+        if target_env == "msvc" {
+            // Hybrid laptops: the NVIDIA and AMD drivers read these exports to start OpenGL on the
+            // dedicated GPU (see `main.rs`).
+            println!("cargo:rustc-link-arg-bins=/EXPORT:NvOptimusEnablement,DATA");
+            println!("cargo:rustc-link-arg-bins=/EXPORT:AmdPowerXpressRequestHighPerformance,DATA");
+        }
     }
     if target_os != "windows" || target_env != "gnu" {
         return;

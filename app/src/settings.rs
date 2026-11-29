@@ -4,7 +4,7 @@ use super::*;
 // ---------------------------------------------------------------- settings window
 
 /// The original's Settings sections, in its order (language file frmSettings.tMenu.*).
-pub(crate) const SETTINGS_PAGES: [&str; 17] = [
+pub(crate) const SETTINGS_PAGES: [&str; 16] = [
     "Display",
     "Outputs / NDI / OMT / SRT",
     "Options",
@@ -21,10 +21,10 @@ pub(crate) const SETTINGS_PAGES: [&str; 17] = [
     "Scripting",
     "Alerts",
     "About",
-    "Streaming",
 ];
-/// Sections built in this version (indexes into SETTINGS_PAGES).
-pub(crate) const SETTINGS_BUILT: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16];
+/// Sections built in this version (indexes into SETTINGS_PAGES). Streaming has no page of its
+/// own: its button is on the Outputs page.
+pub(crate) const SETTINGS_BUILT: [usize; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15];
 
 pub(crate) fn settings_navigation(ui: &mut egui::Ui, pages: &[&str], built: &[usize], groups: &[(&str, &[usize])],
     selected: &mut usize, max_height: f32)
@@ -779,6 +779,25 @@ pub(crate) fn settings_page(ui: &mut egui::Ui, s: &mut Switcher, graphics_adapte
                 let adapters = ui.data_mut(|data| {
                     data.get_temp_mut_or_insert_with(egui::Id::new("video-adapters"), media::video_adapter_names).clone()
                 });
+                let active = ui.data_mut(|data| {
+                    data.get_temp_mut_or_insert_with(egui::Id::new("video-adapter-active"), media::active_video_adapter).clone()
+                });
+                match active {
+                    Some(name) => {
+                        let memory = media::video_adapter_memory().into_iter().find(|(adapter, _)| *adapter == name).map(|(_, bytes)| bytes);
+                        let size = memory.map(|bytes| format!(", {:.1} GB", bytes as f64 / (1u64 << 30) as f64)).unwrap_or_default();
+                        ui.label(format!("D3D11 adapter (decoding and recording): {name}{size}"));
+                        if memory.is_some_and(|bytes| bytes < media::MIN_COMFORTABLE_VRAM) {
+                            ui.label(RichText::new("This adapter has less than 3 GB of dedicated video memory. Choose a dedicated GPU if there is one.")
+                                .size(11.0).color(egui::Color32::from_rgb(0xff, 0xbe, 0x3c)));
+                        }
+                        if !media::renderer_matches_adapter(graphics_adapter, &name) {
+                            ui.label(RichText::new("OpenGL and D3D11 use different adapters: Program frames are copied through system memory. Set LiveMix to High performance in Windows Graphics settings and choose the same adapter here, then restart.")
+                                .size(11.0).color(egui::Color32::from_rgb(0xff, 0xbe, 0x3c)));
+                        }
+                    }
+                    None => { ui.label("D3D11 adapter: unavailable"); }
+                }
                 let label = match s.cfg.video_adapter.as_str() {
                     "" => "Automatic",
                     "@high" => "High performance",
@@ -844,6 +863,13 @@ pub(crate) fn settings_page(ui: &mut egui::Ui, s: &mut Switcher, graphics_adapte
             }
         }
         1 => {
+            ui.horizontal(|ui| {
+                if ui.button(tr(ui, "Streaming settings…")).on_hover_text(tr(ui, "RTMP, RTMPS and SRT destinations: server, key, resolution, bitrate and codec")).clicked() {
+                    s.stream_setup = true;
+                }
+                ui.label(RichText::new("Recording and streaming destinations are also under the gear buttons of the main window.").size(11.0).color(TEXT_DIM));
+            });
+            ui.separator();
             output_routes(ui, s);
             ui.label(RichText::new("NDI, OMT and SRT use the selected video route.").size(11.0).color(TEXT_DIM));
             ui.separator();
@@ -936,10 +962,6 @@ pub(crate) fn settings_page(ui: &mut egui::Ui, s: &mut Switcher, graphics_adapte
             let backend = if cfg!(windows) { "Media Foundation" } else { "AVFoundation" };
             ui.label(format!("Video devices: {backend} · Blackmagic driver {}", if media::blackmagic_driver_installed() { "available" } else { "not found" }));
             ui.label(format!("FFmpeg: {}", crate::stream::ffmpeg_location()));
-        }
-        16 => {
-            if ui.button("Open RTMP streaming setup").clicked() { s.stream_setup = true; }
-            if ui.button("Configure NDI, OMT and SRT outputs").clicked() { s.cfg.page = 1; }
         }
         _ => {
             ui.label(RichText::new("This section is unavailable in this build.").color(TEXT_DIM));

@@ -147,6 +147,11 @@ const AUDIO_TAP: &str = r#"
         } catch (_) {}
     }
     addEventListener("playing", event => attach(event.target), true);
+    // A media element may start playing before its sound arrives (a video call adds the guest's
+    // audio track to the stream after the picture), so look again for elements that have none yet.
+    setInterval(() => {
+        try { for (const element of document.querySelectorAll("video,audio")) if (!element.paused) attach(element); } catch (_) {}
+    }, 1000);
     if (!top) {
         // Frames resume their own media context; the top page collects what they send.
         setInterval(() => { if (mediaContext?.state === "suspended") mediaContext.resume().catch(() => {}); }, 1000);
@@ -253,6 +258,8 @@ impl Browser {
             "--remote-debugging-port=0", "--no-first-run", "--disable-extensions",
             "--disable-background-networking", "--disable-sync", "--no-default-browser-check", "--hide-scrollbars",
             "--mute-audio", "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
+            // Guests of a video call start talking without anyone clicking the page.
+            "--autoplay-policy=no-user-gesture-required",
             // Keep embedded frames in the page's process so the audio tap also runs inside them.
             "--disable-site-isolation-trials", "--disable-features=IsolateOrigins,site-per-process", "about:blank"])
             .arg(format!("--user-data-dir={}", profile.display()))
@@ -322,6 +329,8 @@ struct Page {
     target: String,
     socket: WebSocket<TcpStream>,
     id: u64,
+    /// The newest screencast picture (JPEG) and its session number, not yet acknowledged.
+    pending: Option<(Vec<u8>, i64)>,
 }
 
 impl Drop for Page {
@@ -344,19 +353,54 @@ impl Page {
 
     fn new(browser: Arc<Browser>, shared: &Shared) -> Result<Self, String> {
         let mut control = Self { browser: browser.clone(), target: String::new(),
-            socket: Self::socket(browser.port, &browser.devtools_path)?, id: 0 };
+            socket: Self::socket(browser.port, &browser.devtools_path)?, id: 0, pending: None };
         let description = control.command(shared, "Target.createTarget",
             json!({"url":"about:blank","newWindow":true,"width":1280,"height":720}))?;
         let target = description["targetId"].as_str().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
             .ok_or("Invalid browser page ID")?.to_owned();
         let socket = Self::socket(browser.port, &format!("/devtools/page/{target}"));
         match socket {
-            Ok(socket) => Ok(Self { browser, target, socket, id: 0 }),
+            Ok(socket) => Ok(Self { browser, target, socket, id: 0, pending: None }),
             Err(error) => {
                 let _ = browser.request("GET", &format!("/json/close/{target}"));
                 Err(format!("Could not attach to Chromium page: {error}"))
             }
         }
+    }
+
+    /// Keeps a picture the browser pushed. An older one still waiting is released so that the
+    /// browser goes on sending.
+    fn keep_frame(&mut self, params: &Value) -> Result<(), String> {
+        let (Some(data), Some(session)) = (params["data"].as_str(), params["sessionId"].as_i64()) else { return Ok(()) };
+        let Ok(bytes) = STANDARD.decode(data) else { return Ok(()) };
+        if let Some((_, old)) = self.pending.replace((bytes, session)) { self.acknowledge(old)?; }
+        Ok(())
+    }
+
+    /// Tells the browser it may send the next screencast picture.
+    fn acknowledge(&mut self, session: i64) -> Result<(), String> {
+        self.id += 1;
+        self.socket.send(Message::Text(json!({"id":self.id, "method":"Page.screencastFrameAck",
+            "params":{"sessionId":session}}).to_string().into())).map_err(|e| e.to_string())
+    }
+
+    /// Waits up to `wait` for the browser to push a picture, which `pending` then holds.
+    fn wait_frame(&mut self, wait: Duration) -> Result<(), String> {
+        if self.pending.is_some() { return Ok(()); }
+        let _ = self.socket.get_mut().set_read_timeout(Some(wait.max(Duration::from_millis(1))));
+        let result = match self.socket.read() {
+            Ok(Message::Text(text)) => match serde_json::from_str::<Value>(text.as_str()) {
+                Ok(message) if message["method"] == "Page.screencastFrame" => self.keep_frame(&message["params"]),
+                _ => Ok(()),
+            },
+            Ok(Message::Close(_)) => Err("Browser capture stopped".into()),
+            Ok(_) => Ok(()),
+            Err(tungstenite::Error::Io(error)) if matches!(error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => Ok(()),
+            Err(error) => Err(error.to_string()),
+        };
+        let _ = self.socket.get_mut().set_read_timeout(Some(Duration::from_millis(750)));
+        result
     }
 
     fn command(&mut self, shared: &Shared, method: &str, params: Value) -> Result<Value, String> {
@@ -382,6 +426,10 @@ impl Page {
             match self.socket.read() {
                 Ok(Message::Text(text)) => {
                     let Ok(message) = serde_json::from_str::<Value>(text.as_str()) else { continue };
+                    if message["method"] == "Page.screencastFrame" {
+                        self.keep_frame(&message["params"])?;
+                        continue;
+                    }
                     if message["method"] == "Page.javascriptDialogOpening" {
                         self.id += 1;
                         self.socket.send(Message::Text(json!({"id":self.id, "method":"Page.handleJavaScriptDialog",
@@ -417,6 +465,13 @@ pub fn run(shared: Arc<Shared>, url: String, transparent: bool) {
         }
         let navigation = page.command(&shared, "Page.navigate", json!({"url":url}))?;
         if let Some(error) = navigation["errorText"].as_str() { return Err(error.into()); }
+        // The browser pushes each new picture (JPEG, so no alpha) as soon as the page changes, at
+        // 30 a second and more. A transparent page needs alpha and is asked for one PNG at a time.
+        let screencast = !transparent;
+        if screencast {
+            page.command(&shared, "Page.startScreencast",
+                json!({"format":"jpeg","quality":90,"maxWidth":1280,"maxHeight":720,"everyNthFrame":1}))?;
+        }
         let mut first = true;
         let mut next_picture = Instant::now();
         while !shared.stop.load(Relaxed) {
@@ -440,23 +495,42 @@ pub fn run(shared: Arc<Shared>, url: String, transparent: bool) {
                     }
                 }
             }
-            if started < next_picture {
-                std::thread::sleep((next_picture - started).min(Duration::from_millis(12)));
-                continue;
-            }
-            let result = page.command(&shared, "Page.captureScreenshot", json!({"format":"png","fromSurface":true}))?;
-            let data = result["data"].as_str().ok_or("Chromium did not return a picture")?;
-            let bytes = STANDARD.decode(data).map_err(|e| e.to_string())?;
-            let rgba = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-                .map_err(|error| error.to_string())?.into_rgba8();
+            let rgba = if screencast {
+                // The browser sends the next picture only after this one is acknowledged, so
+                // holding the acknowledgement until a picture is due also slows the browser down
+                // for inputs that are not on air.
+                page.wait_frame(Duration::from_millis(8))?;
+                if Instant::now() < next_picture || page.pending.is_none() { continue; }
+                let (bytes, session) = page.pending.take().ok_or("No picture")?;
+                page.acknowledge(session)?;
+                image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
+                    .map_err(|error| error.to_string())?.into_rgba8()
+            } else {
+                if started < next_picture {
+                    std::thread::sleep((next_picture - started).min(Duration::from_millis(12)));
+                    continue;
+                }
+                let result = page.command(&shared, "Page.captureScreenshot", json!({"format":"png","fromSurface":true}))?;
+                let data = result["data"].as_str().ok_or("Chromium did not return a picture")?;
+                let bytes = STANDARD.decode(data).map_err(|e| e.to_string())?;
+                image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                    .map_err(|error| error.to_string())?.into_rgba8()
+            };
             let (w, h) = rgba.dimensions();
             if first {
                 shared.set_status("");
                 first = false;
             }
             crate::ffmpeg_media::publish(&shared, Frame { w: w as usize, h: h as usize, rgba: rgba.into_raw() });
-            let rate = shared.browser_fps.load(Relaxed).clamp(2, 20);
-            next_picture = started + Duration::from_millis(1000 / rate);
+            let rate = shared.browser_fps.load(Relaxed).clamp(2, 60);
+            let interval = Duration::from_millis(1000 / rate);
+            if screencast {
+                // Keep the rhythm of the pictures instead of drifting by the time each one took.
+                next_picture += interval;
+                if next_picture + interval < Instant::now() { next_picture = Instant::now(); }
+            } else {
+                next_picture = started + interval;
+            }
         }
         Ok(())
     })();
@@ -465,6 +539,162 @@ pub fn run(shared: Arc<Shared>, url: String, transparent: bool) {
     }
 }
 
+
+/// A guest of a real VDO.Ninja room whose microphone is Chrome's fake device (a beep), seen
+/// through the same link a Video Call input uses. Needs internet and a browser; the room is a
+/// throwaway one.
+#[test]
+#[ignore = "requires an installed Chrome or Edge browser and internet access to vdo.ninja"]
+fn vdo_ninja_guest_sound_reaches_the_input() {
+    let call = crate::video_call::Call { guest: "guest1".into(), ..crate::video_call::Call::new() };
+    let profile = std::env::temp_dir().join(format!("livemix-guest-{}", std::process::id()));
+    std::fs::create_dir_all(&profile).unwrap();
+    let mut guest = ProcessCommand::new(executable().expect("a browser"))
+        .args(["--headless=new", "--no-first-run", "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream",
+            "--autoplay-policy=no-user-gesture-required", "--mute-audio"])
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg(format!("https://{}/?room={}&push=guest1&autostart&webcam&cleanoutput", call.domain, call.room))
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("guest browser");
+    let shared = Arc::new(Shared::default());
+    let worker_shared = shared.clone();
+    let link = call.view_link();
+    let worker = std::thread::spawn(move || run(worker_shared, link, false));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (mut audible, mut picture) = (false, false);
+    while Instant::now() < deadline && !(audible && picture) {
+        audible |= crate::audio::input_peak((&shared, false, 1.0), Instant::now()) > 0.02;
+        if let Some(frame) = &*shared.frame.lock().unwrap() {
+            // The fake camera is a moving green pattern: any green pixel is the guest.
+            picture |= frame.rgba.chunks_exact(4).step_by(997).any(|p| p[1] > 150 && p[0] < 120 && p[2] < 120);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    shared.stop.store(true, Relaxed);
+    let status = shared.status.lock().unwrap().clone();
+    let _ = worker.join();
+    let _ = guest.kill();
+    let _ = guest.wait();
+    let _ = std::fs::remove_dir_all(&profile);
+    println!("audible={audible} picture={picture} status={status:?} room={}", call.room);
+    assert!(audible, "no guest sound reached the input (picture seen: {picture}); {status}");
+}
+
+/// A page that changes on every browser frame must reach the input at its on-air rate of 30
+/// pictures a second.
+#[test]
+#[ignore = "requires an installed Chrome or Edge browser"]
+fn browser_delivers_thirty_pictures_a_second() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let shared = Arc::new(Shared::default());
+    shared.browser_fps.store(30, Relaxed);
+    let server_shared = shared.clone();
+    let server = std::thread::spawn(move || {
+        while !server_shared.stop.load(Relaxed) {
+            match listener.accept() {
+                Ok((mut socket, _)) => {
+                    socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                    let mut request = [0; 2048];
+                    let _ = socket.read(&mut request);
+                    let html = r##"<!doctype html><body style="margin:0;background:#202020"><div id=d style="position:absolute;width:200px;height:200px;background:#e03030"></div><script>
+                    let n = 0; function tick() { n++; d.style.left = (n * 7 % 1000) + "px"; d.style.top = (n * 3 % 500) + "px"; requestAnimationFrame(tick); } tick();
+                    </script>"##;
+                    let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => break,
+            }
+        }
+    });
+    let worker_shared = shared.clone();
+    let worker = std::thread::spawn(move || run(worker_shared, format!("http://{address}/"), false));
+    // Starting the browser can take several seconds on a busy machine; measure once pictures flow.
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while shared.seq.load(Relaxed) == 0 && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(100)); }
+    std::thread::sleep(Duration::from_secs(3));
+    let before = shared.seq.load(Relaxed);
+    let started = Instant::now();
+    std::thread::sleep(Duration::from_secs(5));
+    let rate = (shared.seq.load(Relaxed) - before) as f64 / started.elapsed().as_secs_f64();
+    shared.stop.store(true, Relaxed);
+    worker.join().unwrap();
+    server.join().unwrap();
+    println!("pictures per second: {rate:.1}");
+    assert!(rate >= 27.0, "only {rate:.1} pictures a second; status {:?}", shared.status.lock().unwrap());
+}
+
+/// Starts a headless browser on `url` with a fake camera and microphone.
+#[cfg(test)]
+fn fake_browser(tag: &str, url: &str) -> (Child, PathBuf) {
+    let profile = std::env::temp_dir().join(format!("livemix-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&profile).unwrap();
+    let child = ProcessCommand::new(executable().expect("a browser"))
+        .args(["--headless=new", "--no-first-run", "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream",
+            "--autoplay-policy=no-user-gesture-required", "--mute-audio"])
+        .arg(format!("--user-data-dir={}", profile.display())).arg(url)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("browser");
+    (child, profile)
+}
+
+/// Explores what the VDO.Ninja API answers for a room with one guest and a director page that
+/// has the API on. Prints the raw answers.
+#[test]
+#[ignore = "requires an installed Chrome or Edge browser and internet access to vdo.ninja"]
+fn vdo_ninja_api_answers_for_a_room() {
+    let call = crate::video_call::Call { guest: "guest1".into(), control: true, ..crate::video_call::Call::new() };
+    let (mut guest, guest_profile) = fake_browser("api-guest", &format!("https://{}/?room={}&push=guest1&autostart&webcam&cleanoutput", call.domain, call.room));
+    let (mut director, director_profile) = fake_browser("api-director", &call.director_link());
+    std::thread::sleep(Duration::from_secs(20));
+    let key = call.api_key.clone();
+    for (action, target, value) in [("getGuestList", None, None), ("getDetails", None, None), ("getStreamIDs", None, None)] {
+        println!("{action}: {:?}", crate::video_call::api_call(&key, action, target, value));
+    }
+    println!("mic toggle guest slot 1: {:?}", crate::video_call::api_call(&key, "mic", Some("1"), None));
+    println!("mic toggle guest by id: {:?}", crate::video_call::api_call(&key, "mic", Some("guest1"), None));
+    println!("volume guest 1 -> 50: {:?}", crate::video_call::api_call(&key, "volume", Some("1"), Some("50")));
+    println!("addScene 1 -> 1: {:?}", crate::video_call::api_call(&key, "addScene", Some("1"), Some("1")));
+    println!("guest list after: {:?}", crate::video_call::api_call(&key, "getGuestList", None, None));
+    println!("hangup guest 1: {:?}", crate::video_call::api_call(&key, "hangup", Some("1"), None));
+    std::thread::sleep(Duration::from_secs(3));
+    println!("guest list after hangup: {:?}", crate::video_call::api_call(&key, "getGuestList", None, None));
+    for (child, profile) in [(&mut guest, guest_profile), (&mut director, director_profile)] {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(profile);
+    }
+}
+
+/// The guest list and the commands of `video_call`, against a real room with a guest and a
+/// director page.
+#[test]
+#[ignore = "requires an installed Chrome or Edge browser and internet access to vdo.ninja"]
+fn vdo_ninja_link_lists_and_disconnects_a_guest() {
+    let call = crate::video_call::Call { control: true, ..crate::video_call::Call::new() };
+    let (mut guest, guest_profile) = fake_browser("link-guest", &format!("https://{}/?room={}&push=guest1&autostart&webcam&cleanoutput", call.domain, call.room));
+    let (mut director, director_profile) = fake_browser("link-director", &call.director_link());
+    crate::video_call::sync(&[(9001, call.api_key.clone())]);
+    let wait = |what: &str, done: &dyn Fn(&crate::video_call::LinkState) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while Instant::now() < deadline {
+            if crate::video_call::state(9001).is_some_and(|state| done(&state)) { return; }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        panic!("{what}: {:?}", crate::video_call::state(9001));
+    };
+    wait("the guest never appeared", &|state| state.guests.iter().any(|guest| guest.id == "guest1"));
+    crate::video_call::send(9001, crate::video_call::Command::ToggleMic("1".into()));
+    crate::video_call::send(9001, crate::video_call::Command::Hangup("1".into()));
+    wait("the guest was not disconnected", &|state| state.connected && state.guests.is_empty());
+    crate::video_call::sync(&[]);
+    assert!(crate::video_call::state(9001).is_none(), "the link must end when no input wants it");
+    for (child, profile) in [(&mut guest, guest_profile), (&mut director, director_profile)] {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(profile);
+    }
+}
 
 #[test]
 fn web_input_restricts_top_level_navigation() {

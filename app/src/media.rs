@@ -371,6 +371,25 @@ pub fn video_adapter_names() -> Vec<String> {
     video_adapters().into_iter().map(|(_, name)| name).collect()
 }
 
+/// Hardware adapters with their dedicated video memory in bytes, in high-performance order (the
+/// dedicated GPU of a hybrid laptop first).
+pub fn video_adapter_memory() -> Vec<(String, u64)> {
+    video_adapters().into_iter().filter_map(|(adapter, name)| {
+        let memory = unsafe { adapter.GetDesc1().ok()? }.DedicatedVideoMemory as u64;
+        Some((name, memory))
+    }).collect()
+}
+
+/// Below this much dedicated memory a GPU struggles with several 1080p or 4K inputs and Replay.
+pub const MIN_COMFORTABLE_VRAM: u64 = 3 << 30;
+
+/// The adapter the D3D11 decoding and recording path is using, creating the shared device if no
+/// input has needed it yet.
+pub fn active_video_adapter() -> Option<String> {
+    if !mf_init() { return None; }
+    unsafe { video_device_manager() }.ok().map(|(_, name)| name)
+}
+
 pub(crate) fn renderer_matches_adapter(renderer: &str, adapter: &str) -> bool {
     !adapter.is_empty() && renderer.to_ascii_lowercase().contains(&adapter.to_ascii_lowercase())
 }
@@ -1877,6 +1896,70 @@ mod tests {
         assert!(decoder.starts_with("Media Foundation") || decoder.starts_with("FFmpeg · software · fallback:"),
             "{decoder}");
         println!("{decoder}");
+    }
+
+    /// Records 60 frames of 33 ms with tone audio, optionally skipping `gap_ms` of capture time after
+    /// frame 20 (a render stall), and returns (video start, audio start, video end, audio end) in
+    /// seconds as FFprobe reads them.
+    fn record_and_probe(hw: bool, gap_ms: u64) -> [f64; 4] {
+        let dir = std::env::current_dir().unwrap().join("target").join("media-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("sync-{}-{hw}-{gap_ms}.mp4", std::process::id()));
+        let (rec, worker) = Recorder::spawn_writer(path.to_string_lossy().into_owned(), RecOpts { hw, ..RecOpts::default() });
+        let error = Arc::clone(&rec.error);
+        let origin = Instant::now();
+        for f in 0..60u64 {
+            let stall = if f > 20 { gap_ms } else { 0 };
+            let mut frame = RecFrame {
+                timeline_origin: None, surface: None, nv12: false, audio: crate::audio::test_tone(1600),
+                pixels: Arc::new(vec![(f * 4) as u8; 320 * 180 * 4]), w: 320, h: 180, bgra: false,
+                captured_at: origin + Duration::from_millis(33 * f + stall),
+            };
+            loop {
+                match rec.tx.try_send(frame) {
+                    Ok(()) => break,
+                    Err(std::sync::mpsc::TrySendError::Full(pending)) => {
+                        assert!(origin.elapsed() < Duration::from_secs(30), "The encoder stopped consuming frames");
+                        frame = pending;
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => panic!("Recorder stopped: {}", error.lock().unwrap()),
+                }
+            }
+        }
+        drop(rec);
+        worker.join().unwrap();
+        assert_eq!(error.lock().unwrap().as_str(), "");
+        let output = crate::audio::ffprobe_command().args(["-v", "error", "-show_entries", "stream=codec_type,start_time,duration",
+            "-of", "csv=p=0"]).arg(&path).output().unwrap();
+        let _ = std::fs::remove_file(&path);
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let read = |kind: &str| -> (f64, f64) {
+            let line = text.lines().find(|line| line.contains(kind)).unwrap_or_else(|| panic!("no {kind} stream in {text:?}"));
+            let fields: Vec<f64> = line.split(',').skip(1).map(|field| field.parse().unwrap_or(0.0)).collect();
+            (fields[0], fields[0] + fields[1])
+        };
+        let (video_start, video_end) = read("video");
+        let (audio_start, audio_end) = read("audio");
+        println!("hw={hw} gap={gap_ms} ms: video {video_start:.3}..{video_end:.3} s, audio {audio_start:.3}..{audio_end:.3} s");
+        [video_start, audio_start, video_end, audio_end]
+    }
+
+    /// The pictures and the sound of a recording start together and end together, with and without a
+    /// capture stall (LiveCraft issues 58 and 60 found 70-120 ms of start offset and ~0.8 s of
+    /// drift after a 175 ms stall).
+    #[test]
+    #[ignore = "requires FFmpeg and FFprobe; the hardware case also needs a D3D11 encoder"]
+    fn recorded_mp4_keeps_picture_and_sound_together() {
+        for hw in [false, true] {
+            for gap in [0, 175] {
+                let [video_start, audio_start, video_end, audio_end] = record_and_probe(hw, gap);
+                assert!((video_start - audio_start).abs() <= 0.040,
+                    "hw={hw} gap={gap}: streams start {:.0} ms apart", (video_start - audio_start) * 1000.0);
+                assert!((video_end - audio_end).abs() <= 0.250,
+                    "hw={hw} gap={gap}: streams end {:.0} ms apart", (video_end - audio_end) * 1000.0);
+            }
+        }
     }
 
     #[test]

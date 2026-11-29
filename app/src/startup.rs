@@ -27,6 +27,9 @@ pub(crate) fn initialize(ctx: &egui::Context, gl: Option<&eframe::glow::Context>
                 preference = adapter;
             }
         }
+        // No adapter matches the OpenGL renderer: take the high-performance (dedicated) GPU
+        // instead of whichever adapter Windows lists first.
+        if preference.is_empty() { preference = "@high".into(); }
         media::select_video_adapter(&preference);
     }
     app

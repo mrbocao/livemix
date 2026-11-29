@@ -875,6 +875,17 @@ pub(crate) fn input_general(ui: &mut egui::Ui, inp: &mut Input, others: &[(usize
             ui.label(RichText::new(f).size(11.0).color(TEXT_DIM));
             ui.end_row();
         }
+        if let Some(call) = &mut inp.call {
+            ui.label("Video call");
+            let input = inp.id;
+            ui.vertical(|ui| {
+                if video_call_fields(ui, call, false, Some(input)) && call.validate().is_ok() {
+                    if let Kind::Web { url, .. } = &mut inp.kind { *url = call.view_link(); }
+                    inp.restart_req = true;
+                }
+            });
+            ui.end_row();
+        }
         if let Kind::Web { url, transparent } = &mut inp.kind {
             ui.label("URL");
             let id = egui::Id::new(("web-url", inp.id));
@@ -1069,6 +1080,9 @@ pub(crate) fn input_general(ui: &mut egui::Ui, inp: &mut Input, others: &[(usize
     // txtSourceDeinterlacing in frmInputSettings pGeneral).
     let unavailable = || "Not available".to_string();
     let (source_aspect, source_rate, source_res) = match (&inp.cam_current, inp.tex) {
+        // A web page is drawn by the embedded browser at 1280 x 720 whatever the project size, and
+        // sent at up to 30 pictures a second (2 when the input is not on air).
+        _ if matches!(inp.kind, Kind::Web { .. }) => ("1.778:1".to_string(), "Up to 30 fps".to_string(), "1280 x 720".to_string()),
         (Some(mode), _) if mode.w > 0 && mode.h > 0 => (
             format!("{:.3}:1", mode.w as f32 / mode.h as f32),
             format!("{:.2} fps", mode.fps()),
@@ -1810,11 +1824,11 @@ pub(crate) fn input_audio_general(ui: &mut egui::Ui, inp: &mut Input) {
     });
 }
 
-pub(crate) fn input_audio(ui: &mut egui::Ui, input: &mut Input, page_height: f32) {
+pub(crate) fn input_audio(ui: &mut egui::Ui, input: &mut Input, page_height: f32, others: &[(u32, String)], plugins: &mut clap::Registry) {
     let id = ui.make_persistent_id(("audio-settings-page", input.id));
     let mut page = ui.data(|data| data.get_temp::<usize>(id)).unwrap_or_default();
     ui.horizontal_wrapped(|ui| {
-        for (index, name) in ["General", "EQ", "Compressor", "Noise Gate", "Channel Mixer", "Channel Matrix", "Bus Mixer", "Dynamics"].into_iter().enumerate() {
+        for (index, name) in ["General", "EQ", "Compressor", "Noise Gate", "Channel Mixer", "Channel Matrix", "Bus Mixer", "Dynamics", "Ducking", "Plug-ins"].into_iter().enumerate() {
             ui.selectable_value(&mut page, index, tr(ui, name));
         }
     });
@@ -1978,8 +1992,116 @@ pub(crate) fn input_audio(ui: &mut egui::Ui, input: &mut Input, page_height: f32
                     .text(tr(ui, "Attack")).suffix(" ms"));
             });
         }
+        8 => {
+            let own = input.id;
+            let fx = &mut input.audio_effects;
+            setting_toggle(ui, &mut fx.duck_enabled, "Duck this input while another input is loud");
+            ui.label(RichText::new("Lowers this input (music, for example) when the trigger input (a microphone) is above the threshold, and raises it again after the release time.")
+                .size(11.0).color(TEXT_DIM));
+            ui.add_enabled_ui(fx.duck_enabled, |ui| {
+                let name = fx.duck_source.and_then(|id| others.iter().find(|(other, _)| *other == id))
+                    .map_or("None".to_owned(), |(_, title)| title.clone());
+                ui.horizontal(|ui| {
+                    ui.label("Trigger input");
+                    egui::ComboBox::from_id_salt(("duck-source", own)).selected_text(name).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut fx.duck_source, None, "None");
+                        for (id, title) in others.iter().filter(|(id, _)| *id != own) {
+                            ui.selectable_value(&mut fx.duck_source, Some(*id), title);
+                        }
+                    });
+                });
+                ui.add(egui::Slider::new(&mut fx.duck_threshold_db, -80.0..=0.0).text("Threshold").suffix(" dBFS"));
+                ui.add(egui::Slider::new(&mut fx.duck_depth_db, 0.0..=60.0).text("Reduction").suffix(" dB"));
+                ui.add(egui::Slider::new(&mut fx.duck_attack_ms, 1.0..=2000.0).logarithmic(true).text("Attack").suffix(" ms"));
+                ui.add(egui::Slider::new(&mut fx.duck_release_ms, 10.0..=10_000.0).logarithmic(true).text("Release").suffix(" ms"));
+            });
+            if input.duck_gain < 0.999 {
+                ui.label(format!("Reducing by {:.1} dB", -crate::master_audio::gain_to_db(input.duck_gain)));
+            }
+        }
+        9 => input_audio_plugins(ui, input, plugins),
         _ => input_audio_general(ui, input),
     });
+}
+
+/// The CLAP plug-in page of an input's Audio Settings.
+fn input_audio_plugins(ui: &mut egui::Ui, input: &mut Input, registry: &mut clap::Registry) {
+    ui.label(RichText::new("CLAP effect plug-ins process this input after the built-in effects, in the order listed. Plug-in windows are not hosted: edit their parameters here. A plug-in that adds latency delays this input against the picture.")
+        .size(11.0).color(TEXT_DIM));
+    ui.horizontal(|ui| {
+        let scanning = registry.scan.is_some();
+        if ui.add_enabled(!scanning, egui::Button::new(if scanning { "Scanning…" } else { "Scan for plug-ins" })).clicked() {
+            registry.start_scan();
+        }
+        ui.label(RichText::new(format!("{} found", registry.catalog.len())).size(11.0).color(TEXT_DIM));
+        if !registry.scan_errors.is_empty() {
+            ui.label(RichText::new(format!("{} files skipped", registry.scan_errors.len())).size(11.0).color(TEXT_DIM))
+                .on_hover_text(registry.scan_errors.join("\n"));
+        }
+    });
+    let mut add = None;
+    egui::ComboBox::from_id_salt(("clap-add", input.id)).selected_text("Add plug-in…").width(280.0).show_ui(ui, |ui| {
+        for info in &registry.catalog {
+            let label = if info.vendor.is_empty() { info.name.clone() } else { format!("{} — {}", info.name, info.vendor) };
+            if ui.selectable_label(false, label).clicked() { add = Some(info.clone()); }
+        }
+    });
+    if let Some(info) = add {
+        let uid = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+        input.plugins.push(clap::PluginSlot { uid, path: info.path, id: info.id, name: info.name, enabled: true, ..Default::default() });
+    }
+    let id = input.id;
+    let (mut remove, mut up, mut down) = (None, None, None);
+    let count = input.plugins.len();
+    for (index, slot) in input.plugins.iter_mut().enumerate() {
+        ui.separator();
+        let key = (id, slot.uid);
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut slot.enabled, "");
+            ui.strong(&slot.name);
+            if let Some(hosted) = registry.hosted.get(&key) {
+                if hosted.latency > 0 {
+                    ui.label(RichText::new(format!("{:.1} ms latency", clap::latency_ms(hosted.latency))).size(10.0).color(TEXT_DIM));
+                }
+            }
+            if ui.add_enabled(index > 0, egui::Button::new("Up")).clicked() { up = Some(index); }
+            if ui.add_enabled(index + 1 < count, egui::Button::new("Down")).clicked() { down = Some(index); }
+            if ui.button("Remove").clicked() { remove = Some(index); }
+        });
+        if let Some(error) = registry.failures.get(&key).cloned() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(error).size(11.0).color(Color32::from_rgb(0xff, 0x80, 0x60)));
+                if ui.small_button("Retry").clicked() { registry.failures.remove(&key); }
+            });
+        }
+        let Some(hosted) = registry.hosted.get_mut(&key) else { continue };
+        let mut changed = Vec::new();
+        egui::CollapsingHeader::new("Parameters").id_salt(("clap-params", id, slot.uid)).show(ui, |ui| {
+            if hosted.params.is_empty() { ui.label("This plug-in exposes no parameters."); }
+            for param in &mut hosted.params {
+                ui.horizontal(|ui| {
+                    ui.label(&param.name);
+                    let mut value = param.value;
+                    let response = if param.stepped {
+                        ui.add_enabled(!param.read_only, egui::DragValue::new(&mut value).range(param.min..=param.max).speed(1.0).fixed_decimals(0))
+                    } else {
+                        ui.add_enabled(!param.read_only, egui::Slider::new(&mut value, param.min..=param.max).show_value(false))
+                    };
+                    if response.changed() { param.value = value; changed.push((param.id, value)); }
+                    ui.label(RichText::new(&param.text).size(10.0).color(TEXT_DIM));
+                });
+            }
+        });
+        for (param, value) in changed {
+            hosted.set_param(param, value);
+            slot.params.retain(|(other, _)| *other != param);
+            slot.params.push((param, value));
+            hosted.requests.rescan.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    if let Some(index) = remove { input.plugins.remove(index); }
+    if let Some(index) = up { input.plugins.swap(index, index - 1); }
+    if let Some(index) = down { input.plugins.swap(index, index + 1); }
 }
 
 pub(crate) fn input_audio_eq(ui: &mut egui::Ui, inp: &mut Input) {

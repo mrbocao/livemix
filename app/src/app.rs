@@ -319,6 +319,13 @@ impl App {
             multi_audio: Default::default(),
             group_audio: Vec::new(),
             window_audio: Default::default(),
+            master_limiters: Default::default(),
+            limiter_reduction: Default::default(),
+            loudness: Default::default(),
+            loudness_cursor: Default::default(),
+            loudness_reading: Default::default(),
+            duck_at: None,
+            clap: Default::default(),
             scopes: Default::default(),
             next_wave: 0.0,
             scope_frame: Default::default(),
@@ -554,7 +561,7 @@ impl App {
                     let key_changed = sh.key.swap(key, Relaxed) != key;
                     sh.deinterlace_blend.store(inp.deinterlace, Relaxed);
                     if matches!(inp.kind, Kind::Web { .. }) {
-                        sh.browser_fps.store(if live.contains(&inp.id) { 15 } else { 2 }, Relaxed);
+                        sh.browser_fps.store(if live.contains(&inp.id) { 30 } else { 2 }, Relaxed);
                     }
                     if feed.colour_adjust != inp.colour_adjust || feed.colour_fx != inp.colour_fx || key_changed || delay_changed {
                         feed.colour_adjust = inp.colour_adjust;

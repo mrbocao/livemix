@@ -225,7 +225,9 @@ pub fn run(
             let item = s.input_mut(id).unwrap();
             let bus = match arg(1)?.to_ascii_lowercase().as_str() {
                 "m" | "master" => &mut item.bus_m, "a" => &mut item.bus_a, "b" => &mut item.bus_b,
-                _ => return Err("Available audio buses are M, A and B".into()),
+                "c" => &mut item.extra_buses[0], "d" => &mut item.extra_buses[1],
+                "e" => &mut item.extra_buses[2], "f" => &mut item.extra_buses[3], "g" => &mut item.extra_buses[4],
+                _ => return Err("Available audio buses are M and A–G".into()),
             };
             *bus = if op == "audiobus" { !*bus } else { op == "audiobuson" };
         }

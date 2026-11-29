@@ -167,6 +167,12 @@ pub fn encode(s: &Switcher) -> Result<String, String> {
                 attr(&mut out, "LiveMixAudioEffects", effects);
             }
         }
+        if !i.plugins.is_empty() {
+            if let Ok(plugins) = serde_json::to_string(&i.plugins) { attr(&mut out, "LiveMixAudioPlugins", plugins); }
+        }
+        if let Some(call) = &i.call {
+            if let Ok(call) = serde_json::to_string(call) { attr(&mut out, "LiveMixVideoCall", call); }
+        }
         attr(&mut out, "Muted", tf(!i.audio_on));
         attr(&mut out, "BusMaster", tf(i.bus_m));
         attr(&mut out, "Collapsed", tf(i.collapsed));
@@ -543,6 +549,13 @@ pub fn decode(s: &mut Switcher, path: &Path, text: &str) -> Result<Vec<String>, 
         {
             input.audio_effects = effects.normalized();
         }
+        if let Some(plugins) = node.attribute("LiveMixAudioPlugins")
+            .and_then(|value| serde_json::from_str::<Vec<crate::clap::PluginSlot>>(value).ok())
+        {
+            input.plugins = plugins;
+        }
+        input.call = node.attribute("LiveMixVideoCall")
+            .and_then(|value| serde_json::from_str::<crate::video_call::Call>(value).ok());
         if let Kind::VideoDelay { source, seconds, resolution } = &mut input.kind {
             *source = node.attribute("LiveMixDelaySource").and_then(|v| v.parse::<usize>().ok())
                 .and_then(|n| n.checked_sub(1)).and_then(|n| input_ids.get(n)).copied();

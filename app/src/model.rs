@@ -546,6 +546,12 @@ pub struct Input {
     /// Live dBFS peak, filled in each frame for the Audio page's meter.
     pub level: [f32; 2],
     pub pre_fader_level: [f32; 2],
+    /// Gain applied by ducking, 1.0 when the input is not ducked. Runtime state, never saved.
+    pub duck_gain: f32,
+    /// CLAP effect plug-ins on this input, in the order the sound goes through them.
+    pub plugins: Vec<crate::clap::PluginSlot>,
+    /// The video call a Web Browser input shows, with the room and links to give to guests.
+    pub call: Option<crate::video_call::Call>,
     pub audio_channels: u8,
     pub bus_m: bool,
     pub bus_a: bool,
@@ -721,6 +727,9 @@ impl Input {
             delay_frames: 0,
             level: [0.0; 2],
             pre_fader_level: [0.0; 2],
+            duck_gain: 1.0,
+            plugins: Vec::new(),
+            call: None,
             audio_channels: 0,
             bus_m: true,
             bus_a: false,
@@ -1141,7 +1150,6 @@ impl AddKind {
         !matches!(
             self,
             AddKind::Dvd
-                | AddKind::VideoCall
                 | AddKind::Zoom
         )
     }
@@ -1173,7 +1181,7 @@ impl AddKind {
             AddKind::VirtualSet => "Compose a backdrop, two presenter layers and a foreground with animated camera presets.",
             AddKind::Mix => "Compose existing inputs into a reusable source. Choose the sources in Input Settings → Layers.",
             AddKind::WebBrowser => "Capture a web page using installed Chrome or Edge.",
-            AddKind::VideoCall => "Remote guests by video call — not available in this version.",
+            AddKind::VideoCall => "Remote guests by video call through VDO.Ninja: send them a link, and their picture and sound arrive in this input.",
             AddKind::Zoom => "Zoom meeting participants — not available in this version.",
             AddKind::Telestrator => "Draw over the program from a web browser. Enable the Web Controller and open /telestrator/ on your tablet or phone.",
         }
@@ -1211,6 +1219,8 @@ pub struct AddDialog {
     pub srt: crate::srt::Connection,
     pub sony_srt: crate::srt::Connection,
     pub path: String,
+    /// The room, password and host of a new Video Call input.
+    pub call: crate::video_call::Call,
     /// Colour type options of the original (frmInput rColour / rTransparent / rColourBars):
     /// 0 = Colour, 1 = Transparent, 2 = Colour Bars.
     pub colour_mode: u8,
@@ -1528,6 +1538,8 @@ pub struct ShortcutBinding {
     /// Action executed by the key or MIDI message (see `Switcher::perform_action`).
     pub action: String,
     /// 0 = no MIDI binding, 1..=16 = MIDI channel as shown in the original.
+    pub midi_device: String,
+    pub replay_target: Option<usize>,
     pub midi_channel: u8,
     pub midi_kind: crate::midi::Kind,
     /// Note number (0..=127). For ControlChange this is the controller number.
@@ -1646,6 +1658,11 @@ pub struct Settings {
     pub default_auto_mix: bool,
     pub headphones_device: String,
     pub headphones_post_master: bool,
+    /// Look-ahead limiter on the Master mix (Program, recordings, streams, Master meter and the
+    /// Master output device). Off by default so that existing projects sound the same.
+    pub master_limiter: bool,
+    pub master_limiter_ceiling_db: f32,
+    pub master_limiter_release_ms: f32,
     pub recent_media: [Vec<String>; 4],
     /// InputSize = 208x156 (ms::.cctor @0x12e000 falls back to 200x150).
     pub input_w: f32,
@@ -1789,6 +1806,9 @@ impl Default for Settings {
             default_auto_mix: false,
             headphones_device: String::new(),
             headphones_post_master: true,
+            master_limiter: false,
+            master_limiter_ceiling_db: -1.0,
+            master_limiter_release_ms: 150.0,
             recent_media: Default::default(),
             input_w: 208.0,
             input_h: 156.0,
@@ -2039,6 +2059,9 @@ impl Switcher {
             format!("default_auto_mix={}", b(c.default_auto_mix)),
             format!("headphones_device={}", serde_json::to_string(&c.headphones_device).unwrap_or_default()),
             format!("headphones_post_master={}", b(c.headphones_post_master)),
+            format!("master_limiter={}", b(c.master_limiter)),
+            format!("master_limiter_ceiling_db={}", c.master_limiter_ceiling_db),
+            format!("master_limiter_release_ms={}", c.master_limiter_release_ms),
             format!("recent_media={}", serde_json::to_string(&c.recent_media).unwrap_or_default()),
             format!("input_size={}x{}", c.input_w, c.input_h),
             format!("input_numbers={}", b(c.input_numbers)),
@@ -2180,6 +2203,9 @@ impl Switcher {
                 "default_auto_mix" => c.default_auto_mix = on,
                 "headphones_device" => c.headphones_device = serde_json::from_str(v).unwrap_or_default(),
                 "headphones_post_master" => c.headphones_post_master = on,
+                "master_limiter" => c.master_limiter = on,
+                "master_limiter_ceiling_db" => c.master_limiter_ceiling_db = v.parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(-1.0).clamp(-24.0, 0.0),
+                "master_limiter_release_ms" => c.master_limiter_release_ms = v.parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(150.0).clamp(5.0, 2000.0),
                 "recent_media" => {
                     if let Ok(history) = serde_json::from_str::<[Vec<String>; 4]>(v) {
                         c.recent_media = history.map(|items| items.into_iter().take(16).collect());
@@ -2436,6 +2462,7 @@ impl Switcher {
                 srt: crate::srt::Settings::default().connection,
                 sony_srt: crate::srt::Connection { listen: true, key_bytes: 16, port: 9000, latency_ms: 120, ..Default::default() },
                 path: String::new(),
+                call: crate::video_call::Call::new(),
                 colour_mode: 0,
                 list: Vec::new(),
                 folder: String::new(),
@@ -2636,7 +2663,12 @@ impl Switcher {
         }
     }
 
+    /// Gain from automatic mixing and from ducking.
     pub fn automatic_audio_gain(&self, input: &Input) -> f32 {
+        self.auto_mix_gain(input) * input.duck_gain
+    }
+
+    fn auto_mix_gain(&self, input: &Input) -> f32 {
         if !input.auto_mix_audio {
             return 1.0;
         }
@@ -3458,6 +3490,7 @@ impl Switcher {
         let n = self.inputs.len() + 1;
         let seed = self.next_id;
         let file_name = std::path::Path::new(d.path.trim()).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let mut call_settings = None;
         let (kind, default_name) = match d.kind {
             AddKind::Camera | AddKind::HyperDeck | AddKind::AudioInput => {
                 if d.kind == AddKind::HyperDeck && d.path.trim().parse::<std::net::IpAddr>().is_err() {
@@ -3527,6 +3560,14 @@ impl Switcher {
                 if !crate::web_input::valid_url(url) { return Err("Enter an HTTP or HTTPS page URL.".into()); }
                 (Kind::Web { url: url.into(), transparent: false }, "Web Browser".into())
             }
+            AddKind::VideoCall => {
+                let mut call = d.call.clone();
+                call.domain = call.domain.trim().to_owned();
+                call.validate()?;
+                let url = call.view_link();
+                call_settings = Some(call);
+                (Kind::Web { url, transparent: false }, "Video Call".into())
+            }
             AddKind::PowerPoint => {
                 let path = std::path::Path::new(d.path.trim());
                 if !path.is_file() || !crate::slides::accepted(path) {
@@ -3591,6 +3632,7 @@ impl Switcher {
         };
         let name = if d.name.trim().is_empty() { default_name } else { d.name.trim().to_string() };
         let mut i = Input::new(0, &name, kind);
+        i.call = call_settings;
         if matches!(i.kind, Kind::VirtualSet { .. }) {
             i.layers[1].place = Position { zoom: 0.48, pan_x: -0.45, pan_y: -0.12, ..Default::default() };
             i.layers[2].place = Position { zoom: 0.48, pan_x: 0.45, pan_y: -0.12, ..Default::default() };
@@ -3874,6 +3916,16 @@ impl Switcher {
             if i.audio_effects != crate::audio::Effects::default() {
                 if let Ok(fx) = serde_json::to_string(&i.audio_effects) {
                     out.push_str(&format!("audio_effects\t{}\t{fx}\n", n + 1));
+                }
+            }
+            if !i.plugins.is_empty() {
+                if let Ok(plugins) = serde_json::to_string(&i.plugins) {
+                    out.push_str(&format!("audio_plugins\t{}\t{plugins}\n", n + 1));
+                }
+            }
+            if let Some(call) = &i.call {
+                if let Ok(call) = serde_json::to_string(call) {
+                    out.push_str(&format!("video_call\t{}\t{call}\n", n + 1));
                 }
             }
             if let Some(m) = &i.cam_mode {
@@ -4201,6 +4253,22 @@ impl Switcher {
                         serde_json::from_str::<crate::audio::Effects>(f[2]))
                     {
                         i.audio_effects = fx.normalized();
+                    }
+                }
+                Some("video_call") if f.len() >= 3 => {
+                    let n: usize = f[1].parse().unwrap_or(0);
+                    if let (Some(i), Ok(call)) = (ids.get(n.wrapping_sub(1)).copied().and_then(|id| s.input_mut(id)),
+                        serde_json::from_str::<crate::video_call::Call>(f[2]))
+                    {
+                        i.call = Some(call);
+                    }
+                }
+                Some("audio_plugins") if f.len() >= 3 => {
+                    let n: usize = f[1].parse().unwrap_or(0);
+                    if let (Some(i), Ok(plugins)) = (ids.get(n.wrapping_sub(1)).copied().and_then(|id| s.input_mut(id)),
+                        serde_json::from_str::<Vec<crate::clap::PluginSlot>>(f[2]))
+                    {
+                        i.plugins = plugins;
                     }
                 }
                 Some("preview") if f.len() >= 2 => {
@@ -4551,6 +4619,10 @@ mod tests {
             i.click_action = 2;
             i.delay_frames = 7;
             i.audio_effects.pan = -0.4;
+            i.call = Some(crate::video_call::Call { domain: "vdo.ninja".into(), room: "roomA1".into(),
+                password: "pw9".into(), guest: "g_1".into(), control: true, api_key: "k3y".into() });
+            i.plugins = vec![crate::clap::PluginSlot { uid: 7, path: "x.clap".into(), id: "a.b".into(),
+                name: "Plug".into(), enabled: true, state: "AAEC".into(), params: vec![(1, 0.5)] }];
             i.colour_adjust = ColourAdjust { brightness: 0.1, contrast: -0.2, saturation: 0.3,
                 red: 0.4, green: -0.5, blue: 0.6, alpha: -0.7, black: 0.125, white: -0.157 };
             i.layers[3] = Layer { on: true, input: Some(b),
@@ -4569,6 +4641,10 @@ mod tests {
         assert_eq!(i.tally_colour, Some([1, 2, 3]));
         assert_eq!((i.click_action, i.delay_frames), (2, 7));
         assert!((i.audio_effects.pan + 0.4).abs() < 1e-6);
+        assert_eq!(i.call, s.input(a).unwrap().call);
+        assert_eq!(i.call.as_ref().map(|call| call.room.as_str()), Some("roomA1"));
+        assert_eq!(i.plugins, s.input(a).unwrap().plugins);
+        assert_eq!(i.plugins.len(), 1);
         assert_eq!(i.colour_adjust, s.input(a).unwrap().colour_adjust);
         let l = i.layers[3];
         assert!(l.on && l.border);

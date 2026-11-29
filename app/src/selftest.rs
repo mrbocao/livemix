@@ -79,6 +79,13 @@ pub fn report() -> String {
     let _ = writeln!(out, "  protocols: {}", net.join(", "));
     let _ = writeln!(out, "Graphics adapters:");
     for gpu in gpus() { let _ = writeln!(out, "  {gpu}"); }
+    #[cfg(windows)]
+    {
+        let _ = writeln!(out, "D3D11 adapters, high-performance order (the first is chosen by Automatic when OpenGL matches none):");
+        for (name, bytes) in crate::media::video_adapter_memory() {
+            let _ = writeln!(out, "  {name}, {:.1} GB dedicated", bytes as f64 / (1u64 << 30) as f64);
+        }
+    }
     for variable in ["LIVEMIX_FFMPEG", "LIVEMIX_FFPROBE", "LIVEMIX_MEDIAMTX_RTMP_PORT", "LIVEMIX_MEDIAMTX_SRT_PORT"] {
         if let Some(value) = std::env::var_os(variable) {
             let _ = writeln!(out, "{variable}={}", value.to_string_lossy());

@@ -1,5 +1,9 @@
 // LiveMix — a live video production switcher.
 
+// A GUI program on Windows, so that starting it opens no console window. The command-line modes
+// (`--report`, `--selftest`, `--gt-report`) attach to the console that started them instead.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod model;
 mod settings_xml;
 #[cfg(windows)]
@@ -36,6 +40,9 @@ mod stream;
 #[cfg(test)]
 mod livecheck;
 mod selftest;
+mod master_audio;
+mod clap;
+mod video_call;
 mod ndi;
 mod omt;
 mod omt_record;
@@ -84,14 +91,58 @@ use sources::*;
 use ui::*;
 use replay::ui::*;
 
+/// Ask the NVIDIA Optimus and AMD switchable-graphics drivers to run LiveMix's OpenGL on the
+/// dedicated GPU of a hybrid laptop. The operator's choice in Windows Graphics settings still wins.
+#[cfg(all(windows, target_env = "msvc"))]
+#[unsafe(no_mangle)]
+#[used]
+pub static NvOptimusEnablement: u32 = 1;
+#[cfg(all(windows, target_env = "msvc"))]
+#[unsafe(no_mangle)]
+#[used]
+pub static AmdPowerXpressRequestHighPerformance: i32 = 1;
+
+/// Gives a command-line mode somewhere to print when the program has no console of its own: the
+/// console of the terminal that started it. Output redirected to a file or pipe is left alone.
+#[cfg(windows)]
+fn attach_parent_console() {
+    use std::os::windows::io::IntoRawHandle;
+    unsafe extern "system" {
+        fn AttachConsole(process: u32) -> i32;
+        fn GetStdHandle(which: u32) -> *mut core::ffi::c_void;
+        fn SetStdHandle(which: u32, handle: *mut core::ffi::c_void) -> i32;
+    }
+    const OUTPUT: u32 = -11i32 as u32;
+    const ERROR: u32 = -12i32 as u32;
+    unsafe {
+        if AttachConsole(u32::MAX) == 0 { return; }
+        for (which, name) in [(OUTPUT, "CONOUT$"), (ERROR, "CONOUT$")] {
+            let current = GetStdHandle(which);
+            if current.is_null() || current as isize == -1 {
+                if let Ok(console) = std::fs::OpenOptions::new().write(true).open(name) {
+                    SetStdHandle(which, console.into_raw_handle());
+                }
+            }
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    if args.iter().any(|arg| matches!(arg.as_str(), "--report" | "--selftest" | "--gt-report")) {
+        attach_parent_console();
+    }
     if let Some(path) = args.iter().position(|arg| arg == "--gt-report").and_then(|at| args.get(at + 1)) {
         // livemix --gt-report <file or folder>: list the GT features LiveMix does not support.
         match gt::report(std::path::Path::new(path)) {
             Ok(text) => { print!("{text}"); std::process::exit(0); }
             Err(error) => { eprintln!("{error}"); std::process::exit(2); }
         }
+    }
+    if let Some(file) = args.iter().position(|arg| arg == "--scan-clap").and_then(|at| args.get(at + 1)) {
+        // livemix --scan-clap <file>: describe a CLAP plug-in file as JSON, in a process of its own.
+        std::process::exit(clap::scan_command(std::path::Path::new(file)));
     }
     if args.iter().any(|arg| arg == "--report") {
         // livemix --report: version, OS, FFmpeg and adapters, to paste into a hardware report.
@@ -412,6 +463,18 @@ struct App {
     group_audio: Vec<((OutputRoute, u32), audio::AudioCursor)>,
     /// Contiguous audio for recordings captured from the window.
     window_audio: audio::AudioCursor,
+    /// One limiter per reader of the Master mix, by (reader, route).
+    master_limiters: Mutex<std::collections::HashMap<(u8, u32), master_audio::Limiter>>,
+    /// Deepest limiter reduction since the last meter update, as `f32` bits.
+    limiter_reduction: std::sync::atomic::AtomicU32,
+    /// Loudness of the Master mix, fed by the meter reader.
+    loudness: master_audio::Loudness,
+    loudness_cursor: audio::AudioCursor,
+    loudness_reading: master_audio::LoudnessReading,
+    /// When the ducking envelopes were last advanced.
+    duck_at: Option<Instant>,
+    /// CLAP plug-ins on the inputs.
+    clap: clap::Registry,
     /// Preview waveform picture and when to refresh it.
     scopes: std::collections::HashMap<u8, egui::TextureHandle>,
     next_wave: f64,
@@ -796,8 +859,19 @@ impl eframe::App for App {
         self.update_media(ctx, video_due);
         self.probe.mark("media");
         self.update_levels();
-        if self.s.show_mixer || self.s.cfg.master_meter || self.s.cfg.mv_audio_program.contains(&true) {
-            self.s.program_audio_level = audio::stereo_peaks(&self.mix_audio(SRC_OUTPUT, Instant::now(), 960));
+        // Always running: the integrated loudness must hear the whole show, not only the time
+        // the mixer is on screen.
+        {
+            // A contiguous stretch of the Master mix at a time, so that the limiter and the
+            // loudness meter see the sound once.
+            let now = Instant::now();
+            let (end, count) = self.loudness_cursor.window(now, 800);
+            if count > 0 {
+                let packet = self.mix_audio_site(SRC_OUTPUT, mixer::SITE_METER, end, count);
+                self.s.program_audio_level = audio::stereo_peaks(&packet);
+                self.loudness.process(&packet);
+                self.loudness_reading = self.loudness.reading();
+            }
         }
         self.probe.mark("levels");
         self.update_recording(t);

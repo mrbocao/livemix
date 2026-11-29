@@ -1,6 +1,9 @@
 //! Audio mixing, metering, monitoring and the mixer panel.
 use super::*;
 
+/// The reader that feeds the Master meter, the loudness meter and the limiter reduction display.
+pub(crate) const SITE_METER: u8 = 1;
+
 fn input_bus(input: &Input, bus: usize) -> bool {
     match bus {
         0 => input.bus_m,
@@ -55,9 +58,90 @@ impl App {
                 input.level = if input.audio_effects.meter_pre_fader { level } else { level.map(|peak| peak * gain) };
             }
         }
+        self.update_ducking(at);
+        self.sync_plugins();
+        let wanted: Vec<(u32, String)> = self.s.inputs.iter().filter_map(|input| {
+            input.call.as_ref().filter(|call| call.control && !call.api_key.is_empty()).map(|call| (input.id, call.api_key.clone()))
+        }).collect();
+        crate::video_call::sync(&wanted);
+    }
+
+    /// Makes the CLAP plug-ins that are running match the ones the inputs ask for: loads new
+    /// ones, drops removed ones, hands each input's sound thread its chain and writes back the
+    /// state of plug-ins whose settings changed.
+    pub(crate) fn sync_plugins(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.clap.poll_scan();
+        let wanted: std::collections::HashSet<(u32, u64)> = self.s.inputs.iter()
+            .flat_map(|input| input.plugins.iter().map(move |slot| (input.id, slot.uid))).collect();
+        self.clap.hosted.retain(|key, _| wanted.contains(key));
+        self.clap.failures.retain(|key, _| wanted.contains(key));
+        self.clap.applied.retain(|id, _| self.s.inputs.iter().any(|input| input.id == *id));
+        let save_due = self.clap.next_save.is_none_or(|at| Instant::now() >= at);
+        let mut saved = false;
+        for input in self.s.inputs.iter_mut().filter(|input| input.kind.has_audio() || !input.plugins.is_empty()) {
+            let mut chain = Vec::new();
+            for slot in &mut input.plugins {
+                let key = (input.id, slot.uid);
+                if !self.clap.hosted.contains_key(&key) && !self.clap.failures.contains_key(&key) {
+                    match clap::Hosted::open(slot) {
+                        Ok(hosted) => { self.clap.hosted.insert(key, hosted); }
+                        Err(error) => { self.clap.failures.insert(key, error); }
+                    }
+                }
+                let Some(hosted) = self.clap.hosted.get_mut(&key) else { continue };
+                hosted.run.enabled.store(slot.enabled, Relaxed);
+                if hosted.requests.rescan.swap(false, Relaxed) { hosted.refresh(); }
+                if save_due && hosted.requests.dirty.swap(false, Relaxed) {
+                    if let Some(state) = hosted.save() { slot.state = state; saved = true; }
+                }
+                chain.push(Arc::clone(&hosted.run));
+            }
+            let signature: Vec<usize> = chain.iter().map(|run| Arc::as_ptr(run) as usize).collect();
+            if self.clap.applied.get(&input.id) == Some(&signature) || (signature.is_empty() && !self.clap.applied.contains_key(&input.id)) {
+                continue;
+            }
+            let Some(shared) = self.media.get(&input.id).and_then(|slot| slot.shared.as_ref()) else { continue };
+            if let Ok(mut buffer) = shared.audio.lock() {
+                buffer.set_plugins(chain);
+                self.clap.applied.insert(input.id, signature);
+            }
+        }
+        if saved { self.clap.next_save = Some(Instant::now() + std::time::Duration::from_secs(1)); }
+    }
+
+    /// Advances every ducked input toward the gain its trigger input calls for. The trigger is
+    /// what is audible from the source input (its level after its own fader).
+    fn update_ducking(&mut self, now: Instant) {
+        let dt = self.duck_at.map_or(0.0, |previous| now.saturating_duration_since(previous).as_secs_f32()).min(0.25);
+        self.duck_at = Some(now);
+        let audible = |input: &Input| {
+            let gain = if input.audio_on { audio::fader_gain(input.volume) } else { 0.0 };
+            input.pre_fader_level[0].max(input.pre_fader_level[1]) * gain
+        };
+        let steps: Vec<(u32, f32, f32, f32)> = self.s.inputs.iter().filter(|input| input.duck_gain != 1.0 || input.audio_effects.duck_enabled)
+            .map(|input| {
+                let fx = &input.audio_effects;
+                let trigger = fx.duck_source.filter(|_| fx.duck_enabled).and_then(|id| self.s.input(id)).filter(|source| source.id != input.id);
+                let target = trigger.map_or(1.0, |source| crate::master_audio::duck_target(
+                    crate::master_audio::gain_to_db(audible(source)), fx.duck_threshold_db, fx.duck_depth_db));
+                (input.id, target, fx.duck_attack_ms, fx.duck_release_ms)
+            }).collect();
+        for (id, target, attack, release) in steps {
+            if let Some(input) = self.s.input_mut(id) {
+                let gain = crate::master_audio::duck_step(input.duck_gain, target, dt, attack, release);
+                input.duck_gain = if (gain - 1.0).abs() < 0.001 && target == 1.0 { 1.0 } else { gain };
+            }
+        }
     }
 
     pub(crate) fn mix_audio(&self, route: u32, at: Instant, frames: usize) -> audio::Packet {
+        self.mix_audio_site(route, 0, at, frames)
+    }
+
+    /// `mix_audio` for one of several readers of the same route (the Master meter, a recording...),
+    /// each of which has its own limiter state because each reads its own stretch of time.
+    pub(crate) fn mix_audio_site(&self, route: u32, site: u8, at: Instant, frames: usize) -> audio::Packet {
         if route & !0xff == AUDIO_BUS_ROUTE {
             return mix_selected_buses(self.s.inputs.iter().filter_map(|input| {
                 let (source, file, gain, delay) = self.audio_input(input)?;
@@ -71,7 +155,9 @@ impl App {
             _ => route.checked_sub(1),
         };
         let gain = if master { self.master_gain() } else { 1.0 };
-        audio::mix_routed(self.s.inputs.iter().filter(|input| {
+        let cfg = &self.s.cfg;
+        let limit = master && cfg.master_limiter;
+        audio::mix_routed_with(self.s.inputs.iter().filter(|input| {
             if master { input.bus_m } else { Some(input.id) == selected }
         }).filter_map(|input| {
             let (source, file, level, delay) = self.audio_input(input)?;
@@ -80,7 +166,19 @@ impl App {
                 input.audio_effects.direct_routes[0].as_ref()
             } else { None };
             Some((source.as_ref(), file, level * gain * auto, delay, matrix))
-        }), at, frames)
+        }), at, frames, |mixed| {
+            let mut limiters = self.master_limiters.lock().unwrap();
+            if !limit {
+                limiters.remove(&(site, route));
+                return;
+            }
+            let limiter = limiters.entry((site, route)).or_insert_with(||
+                crate::master_audio::Limiter::new(cfg.master_limiter_ceiling_db, cfg.master_limiter_release_ms));
+            limiter.configure(cfg.master_limiter_ceiling_db, cfg.master_limiter_release_ms);
+            limiter.process(mixed);
+            let reduction = limiter.take_reduction_db();
+            if site == SITE_METER { self.limiter_reduction.store(reduction.to_bits(), std::sync::atomic::Ordering::Relaxed); }
+        })
     }
 
     pub(crate) fn master_gain(&self) -> f32 {
@@ -114,6 +212,11 @@ impl App {
                 }
             }
             let Some((_, Ok(monitor))) = &self.bus_monitors[bus] else { continue; };
+            if bus == 0 {
+                let cfg = &self.s.cfg;
+                *monitor.limiter.lock().unwrap() = cfg.master_limiter
+                    .then_some((cfg.master_limiter_ceiling_db, cfg.master_limiter_release_ms));
+            }
             let bus_gain = if bus == 0 { self.master_gain() } else { 1.0 };
             let sources = self.s.inputs.iter().filter(|input| input_bus(input, bus)).filter_map(|input| {
                 let (source, file, gain, delay) = self.audio_input(input)?;
@@ -207,7 +310,7 @@ impl App {
                     ui.separator();
                     egui::ScrollArea::both().max_height(240.0).show(ui, |ui| {
                         egui::Grid::new("audio-engine-inputs").striped(true).show(ui, |ui| {
-                            for label in ["Input", "Peak L", "Peak R", "Buffered", "Clock resyncs"] {
+                            for label in ["Input", "Peak L", "Peak R", "Buffered", "Clock resyncs", "Clock drift"] {
                                 ui.strong(tr(ui, label));
                             }
                             ui.end_row();
@@ -222,7 +325,9 @@ impl App {
                                     let (frames, resyncs) = buffer.diagnostics();
                                     ui.label(format!("{:.0} ms", frames as f32 * 1000.0 / audio::RATE as f32));
                                     ui.label(resyncs.to_string());
+                                    ui.label(buffer.drift_ppm().map_or("—".to_owned(), |ppm| format!("{ppm:+.0} ppm")));
                                 } else {
+                                    ui.label("—");
                                     ui.label("—");
                                     ui.label("—");
                                 }
@@ -244,9 +349,41 @@ impl App {
                     if setting_toggle(ui, &mut self.s.cfg.headphones_post_master, "Headphones Post Master Fader").changed() {
                         self.s.save_settings();
                     }
+                    ui.separator();
+                    ui.strong("Limiter");
+                    let mut changed = setting_toggle(ui, &mut self.s.cfg.master_limiter, "Master limiter").changed();
+                    ui.add_enabled_ui(self.s.cfg.master_limiter, |ui| {
+                        changed |= ui.add(egui::Slider::new(&mut self.s.cfg.master_limiter_ceiling_db, -24.0..=0.0)
+                            .text("Ceiling").suffix(" dBFS")).changed();
+                        changed |= ui.add(egui::Slider::new(&mut self.s.cfg.master_limiter_release_ms, 5.0..=2000.0)
+                            .logarithmic(true).text("Release").suffix(" ms")).changed();
+                    });
+                    if self.s.cfg.master_limiter {
+                        let reduction = f32::from_bits(self.limiter_reduction.load(std::sync::atomic::Ordering::Relaxed));
+                        ui.label(RichText::new(format!("Gain reduction: {reduction:.1} dB")).size(11.0).color(TEXT_DIM));
+                    }
+                    if changed { self.s.save_settings(); }
+                    ui.separator();
+                    ui.strong("Loudness (ITU-R BS.1770)");
+                    let reading = self.loudness_reading;
+                    let show = |value: Option<f64>, unit: &str| value.map_or("—".to_owned(), |v| format!("{v:.1} {unit}"));
+                    egui::Grid::new("master-loudness").num_columns(2).show(ui, |ui| {
+                        ui.label("Momentary (400 ms)"); ui.label(show(reading.momentary, "LUFS")); ui.end_row();
+                        ui.label("Short-term (3 s)"); ui.label(show(reading.short_term, "LUFS")); ui.end_row();
+                        ui.label("Integrated"); ui.label(show(reading.integrated, "LUFS")); ui.end_row();
+                        ui.label("True peak"); ui.label(show(reading.true_peak, "dBTP")); ui.end_row();
+                    });
+                    if ui.button("Reset loudness").clicked() {
+                        self.loudness.reset();
+                        self.loudness_reading = Default::default();
+                    }
+                    ui.label(RichText::new("Measured on the Master mix after the limiter. Streaming services normalise to about −14 LUFS; broadcast uses −23 LUFS.")
+                        .size(10.0).color(TEXT_DIM));
                 });
             }
             MixerSettings::Input(id) => {
+                let others: Vec<(u32, String)> = self.s.inputs.iter().filter(|input| input.kind.has_audio())
+                    .map(|input| (input.id, input.title.clone())).collect();
                 if let Some(input) = self.s.input_mut(id) {
                     let screen = ctx.screen_rect();
                     egui::Window::new(format!("{} — {}", locale::text(ctx, "Audio Settings"), input.title))
@@ -257,7 +394,7 @@ impl App {
                         .max_height((screen.height() - 40.0).max(160.0))
                         .show(ctx, |ui| {
                             let page_height = (ui.available_height() - 34.0).max(120.0);
-                            input_audio(ui, input, page_height);
+                            input_audio(ui, input, page_height, &others, &mut self.clap);
                         });
                 } else {
                     open = false;

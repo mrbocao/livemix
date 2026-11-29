@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 /// One incoming MIDI message, already normalised to the fields shortcuts use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Event {
+    pub device: Option<usize>,
     pub kind: Kind,
     /// 0-based channel (the UI shows 1..16).
     pub channel: u8,
@@ -106,7 +107,7 @@ fn parse_bytes(bytes: &[u8], mut push: impl FnMut(Event)) {
             (Kind::NoteOn, 0) => Kind::NoteOff,
             (kind, _) => kind,
         };
-        push(Event { kind, channel, note, value });
+        push(Event { device: None, kind, channel, note, value });
         i += length;
     }
 }
@@ -191,6 +192,7 @@ mod platform {
 
     struct Context {
         events: Arc<Mutex<VecDeque<Event>>>,
+        device: usize,
     }
 
     /// winmm calls back on its own thread; the pointer is the Box kept in `WinInput`.
@@ -214,7 +216,7 @@ mod platform {
         };
         let mut queue = context.events.lock().unwrap_or_else(|error| error.into_inner());
         if queue.len() < 512 {
-            queue.push_back(Event { kind, channel: status & 0x0F, note, value });
+            queue.push_back(Event { device: Some(context.device), kind, channel: status & 0x0F, note, value });
         }
     }
 
@@ -267,7 +269,7 @@ mod platform {
                 if self.open.iter().any(|device| device.index == index) {
                     continue;
                 }
-                let context = Box::into_raw(Box::new(Context { events: self.events.clone() }));
+                let context = Box::into_raw(Box::new(Context { events: self.events.clone(), device: index }));
                 let mut handle = 0usize;
                 let result = unsafe {
                     midiInOpen(&mut handle, index as u32, callback as *const () as usize, context as usize,
@@ -425,7 +427,7 @@ mod platform {
     /// packed to 4 bytes: UInt32 count then the first MIDIPacket at offset 4. The next
     /// packet starts after data[length], 4-byte aligned on ARM64.
     unsafe extern "C" fn read_proc(packet_list: *const u8, ref_con: *mut c_void,
-        _source: *mut c_void)
+        source: *mut c_void)
     {
         if packet_list.is_null() || ref_con.is_null() {
             return;
@@ -438,7 +440,8 @@ mod platform {
             let data = packet.add(10);
             let bytes = std::slice::from_raw_parts(data, length.min(4096));
             let mut events = context.events.lock().unwrap_or_else(|error| error.into_inner());
-            parse_bytes(bytes, |event| {
+            parse_bytes(bytes, |mut event| {
+                event.device = (source as usize).checked_sub(1);
                 if events.len() < 512 {
                     events.push_back(event);
                 }
@@ -528,7 +531,7 @@ mod platform {
                 unsafe { MIDIPortDisconnectSource(self.port, source); }
             }
             self.connected = wanted.into_iter().filter(|source| {
-                unsafe { MIDIPortConnectSource(self.port, *source, std::ptr::null_mut()) == 0 }
+                unsafe { MIDIPortConnectSource(self.port, *source, (0..count).find(|&i| MIDIGetSource(i) == *source).map_or(std::ptr::null_mut(), |i| (i + 1) as *mut c_void)) == 0 }
             }).collect();
         }
     }
@@ -576,7 +579,7 @@ mod tests {
 
     #[test]
     fn note_on_and_off_are_normalised() {
-        assert_eq!(events(&[0x90, 60, 100]), [Event {
+        assert_eq!(events(&[0x90, 60, 100]), [Event { device: None,
             kind: Kind::NoteOn, channel: 0, note: 60, value: 100,
         }]);
         assert_eq!(events(&[0x93, 61, 0])[0].kind, Kind::NoteOff);
@@ -587,6 +590,6 @@ mod tests {
     fn several_messages_in_one_packet() {
         let parsed = events(&[0x90, 36, 100, 0xB0, 7, 64]);
         assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[1], Event { kind: Kind::ControlChange, channel: 0, note: 7, value: 64 });
+        assert_eq!(parsed[1], Event { device: None, kind: Kind::ControlChange, channel: 0, note: 7, value: 64 });
     }
 }
