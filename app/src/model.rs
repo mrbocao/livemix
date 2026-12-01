@@ -548,6 +548,11 @@ pub struct Input {
     pub pre_fader_level: [f32; 2],
     /// Gain applied by ducking, 1.0 when the input is not ducked. Runtime state, never saved.
     pub duck_gain: f32,
+    /// For live inputs: the picture counter last seen, when it last changed, and for how many
+    /// seconds no new picture has come (0 while pictures arrive). Runtime state, never saved.
+    pub picture_seq: u64,
+    pub picture_at: Option<std::time::Instant>,
+    pub stale_secs: f32,
     /// CLAP effect plug-ins on this input, in the order the sound goes through them.
     pub plugins: Vec<crate::clap::PluginSlot>,
     /// The video call a Web Browser input shows, with the room and links to give to guests.
@@ -728,6 +733,9 @@ impl Input {
             level: [0.0; 2],
             pre_fader_level: [0.0; 2],
             duck_gain: 1.0,
+            picture_seq: 0,
+            picture_at: None,
+            stale_secs: 0.0,
             plugins: Vec::new(),
             call: None,
             audio_channels: 0,

@@ -304,6 +304,8 @@ impl App {
             omt_outputs: Default::default(),
             srt_outputs: Default::default(),
             stream_outputs: Default::default(),
+            stream_retry: Default::default(),
+            srt_retry: Default::default(),
             network_scan: None,
             network_thumbnail: None,
             thumbnail_attempts: Default::default(),
@@ -625,6 +627,14 @@ impl App {
                         inp.cam_current = sh.mode.lock().ok().and_then(|m| m.clone());
                     }
                     let seq = sh.seq.load(std::sync::atomic::Ordering::Acquire);
+                    if is_device {
+                        // A camera, capture card or network source that stops sending leaves its last
+                        // picture on screen with nothing to say so: count the seconds without a new one.
+                        let now = std::time::Instant::now();
+                        // A paused input sends nothing on purpose.
+                        if seq != inp.picture_seq || inp.picture_at.is_none() || sh.paused.load(Relaxed) { inp.picture_seq = seq; inp.picture_at = Some(now); }
+                        inp.stale_secs = crate::reconnect::stale_seconds(seq, inp.picture_at.map(|at| now.duration_since(at)), &inp.status);
+                    }
                     let recording_this = multicorder && is_device && !s.mc_off.contains(&inp.id);
                     // MultiCorder has its own source cadence, independent of display uploads.
                     let direct_ndi = match (&inp.kind, &mc_ndi_tool) {

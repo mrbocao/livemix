@@ -192,7 +192,9 @@ pub(crate) fn monitor(ui: &mut egui::Ui, s: &mut Switcher, t: f64, is_output: bo
         let col = if is_output { s.cfg.output_colour } else { s.cfg.preview_colour };
         ui.painter().rect_filled(bar, 0.0, col);
         let heading = if is_output { "Output" } else { "Preview" };
-        let caption = if num > 0 { format!("{num} · {title}") } else { "—".into() };
+        let stale = id.and_then(|i| s.input(i)).map_or(0.0, |input| input.stale_secs);
+        let caption = if num > 0 && stale > 0.0 { format!("{num} · {title} · NO PICTURE {stale:.0} s") }
+            else if num > 0 { format!("{num} · {title}") } else { "—".into() };
         let left = bar.left_center() + Vec2::new(10.0, 0.0);
         let label = ui.painter().text(left, egui::Align2::LEFT_CENTER, tr(ui, heading), egui::FontId::proportional(14.0), Color32::WHITE);
         let right = bar.right() - if is_output { 94.0 } else { 67.0 };

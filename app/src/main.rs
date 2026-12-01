@@ -43,6 +43,7 @@ mod selftest;
 mod master_audio;
 mod clap;
 mod video_call;
+mod reconnect;
 mod ndi;
 mod omt;
 mod omt_record;
@@ -441,6 +442,9 @@ struct App {
     omt_outputs: [Option<((f64, u8), omt::Sender)>; OUTPUT_COUNT],
     srt_outputs: [Option<(([u32; 2], f64), stream::Output)>; OUTPUT_COUNT],
     stream_outputs: [Option<StreamGroup>; stream::COUNT],
+    /// When a stream or SRT output that lost its connection may be started again.
+    stream_retry: [reconnect::Retry; stream::COUNT],
+    srt_retry: [reconnect::Retry; OUTPUT_COUNT],
     network_scan: Option<std::sync::mpsc::Receiver<[Result<Vec<String>, String>; 2]>>,
     network_thumbnail: Option<NetworkThumbnail>,
     thumbnail_attempts: std::collections::HashSet<String>,

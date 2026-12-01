@@ -239,9 +239,11 @@ impl App {
                 if failed { *active = false; }
             }
         }
+        let now = std::time::Instant::now();
         for (channel, slot) in self.srt_outputs.iter_mut().enumerate() {
             let active = &mut self.s.srt_active[channel];
             let status = &mut self.s.srt_status[channel];
+            let retry = &mut self.srt_retry[channel];
             if let Some(error) = offscreen_error.as_ref().filter(|_| *active) {
                 *status = format!("SRT requires offscreen video: {error}");
                 *active = false;
@@ -250,20 +252,31 @@ impl App {
                 let (_, output) = slot.take().unwrap();
                 self.s.srt_logs[channel] = output.diagnostics();
                 output.stop();
+                retry.reset();
             }
+            if !*active { retry.reset(); }
             if *active && slot.is_none() {
+                // A connection that dropped is retried after a pause, until the operator stops it.
+                if let Some(left) = retry.remaining(now) {
+                    *status = reconnect::waiting_text(left, retry.attempts());
+                    continue;
+                }
                 let (size, fps) = self.record_format;
-                self.s.srt_logs[channel].clear();
+                if retry.attempts() == 0 { self.s.srt_logs[channel].clear(); }
                 match stream::Output::start_srt(&self.s.cfg.srt_outputs[channel], size, fps) {
-                    Ok(output) => *slot = Some((self.record_format, output)),
+                    Ok(output) => { *slot = Some((self.record_format, output)); retry.connected(now); }
                     Err(error) => { *status = error; *active = false; }
                 }
             }
-            if let Some((_, output)) = slot {
+            if let Some((_, output)) = slot.as_ref() {
                 let (message, failed) = output.status();
                 *status = message;
                 if self.s.srt_setup == Some(channel) || failed { self.s.srt_logs[channel] = output.diagnostics(); }
-                if failed { *active = false; }
+                if failed {
+                    let wait = retry.failed(now);
+                    *status = reconnect::waiting_text(wait, retry.attempts());
+                    if let Some((_, output)) = slot.take() { output.stop(); }
+                }
             }
         }
         let mut groups: [Vec<(usize, stream::Destination)>; stream::COUNT] = Default::default();
@@ -288,20 +301,29 @@ impl App {
             })).unwrap_or(index);
             groups[leader].push((index, destination.clone()));
         }
-        for (slot, group) in self.stream_outputs.iter_mut().zip(groups) {
+        for (slot_index, (slot, group)) in self.stream_outputs.iter_mut().zip(groups).enumerate() {
+            let retry = &mut self.stream_retry[slot_index];
             if slot.as_ref().is_some_and(|(format, previous, _)| *format != self.record_format || *previous != group) {
                 let (_, previous, output) = slot.take().unwrap();
                 let log = output.diagnostics();
                 for (index, _) in previous { self.s.stream_logs[index].clone_from(&log); }
                 output.stop();
+                retry.reset();
             }
-            if group.is_empty() { continue; }
+            if group.is_empty() { retry.reset(); continue; }
             if slot.is_none() {
+                // A stream that lost its connection goes back on air by itself, after a pause that
+                // grows from 2 to 10 seconds, until the operator stops it.
+                if let Some(left) = retry.remaining(now) {
+                    let text = reconnect::waiting_text(left, retry.attempts());
+                    for (index, _) in &group { self.s.stream_status[*index] = text.clone(); }
+                    continue;
+                }
                 let (size, fps) = self.record_format;
                 let destinations: Vec<_> = group.iter().map(|(_, destination)| destination).collect();
-                for (index, _) in &group { self.s.stream_logs[*index].clear(); }
+                if retry.attempts() == 0 { for (index, _) in &group { self.s.stream_logs[*index].clear(); } }
                 match stream::Output::start_group(&destinations, size, fps) {
-                    Ok(output) => *slot = Some((self.record_format, group.clone(), output)),
+                    Ok(output) => { *slot = Some((self.record_format, group.clone(), output)); retry.connected(now); }
                     Err(error) => {
                         for (index, _) in group {
                             self.s.stream_status[index] = error.clone();
@@ -311,16 +333,21 @@ impl App {
                     }
                 }
             }
-            if let Some((_, _, output)) = slot {
+            if let Some((_, _, output)) = slot.as_ref() {
                 let (message, failed) = output.status();
                 let log = (self.s.stream_setup || failed).then(|| output.diagnostics());
                 let group_size = group.len();
+                let wait = failed.then(|| retry.failed(now));
                 for (index, _) in group {
-                    self.s.stream_status[index] = if group_size > 1 && !failed {
+                    self.s.stream_status[index] = if let Some(wait) = wait {
+                        reconnect::waiting_text(wait, retry.attempts())
+                    } else if group_size > 1 {
                         format!("{message} · shared encoder ({group_size} destinations)")
                     } else { message.clone() };
                     if let Some(log) = &log { self.s.stream_logs[index].clone_from(log); }
-                    if failed { self.s.stream_active[index] = false; }
+                }
+                if failed {
+                    if let Some((_, _, output)) = slot.take() { output.stop(); }
                 }
             }
         }

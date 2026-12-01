@@ -469,6 +469,63 @@ fn rtmp_loopback(count: usize, hevc: bool, youtube: bool) {
     }
 }
 
+/// A stream whose receiver disappears reports a failure, and a new output on the same address
+/// reaches the receiver once it is back: what the automatic reconnection in `outputs.rs` relies on.
+#[test]
+#[ignore = "requires an FFmpeg build with RTMP listen support"]
+fn an_rtmp_stream_can_go_back_on_air_after_the_receiver_returns() {
+    use std::time::Instant;
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    drop(socket);
+    let url = format!("rtmp://127.0.0.1:{port}/live/test");
+    let receiver = |seconds: &str, path: &std::path::Path| {
+        command().args(["-hide_banner", "-loglevel", "error", "-y", "-listen", "1", "-i", &url,
+            "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-t", seconds, "-f", "flv"])
+            .arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
+    };
+    let frame = NetworkFrame { pixels: Arc::new([20, 55, 180, 255].repeat(320 * 180)), width: 320, height: 180 };
+    let packet = crate::audio::test_tone(1920);
+    let destination = Destination { url: url.clone(), quality: 4, ..Default::default() };
+    let feed = |output: &Output, until: &mut dyn FnMut() -> bool, limit: Duration| {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline && !until() {
+            output.submit_audio(frame.clone(), packet.clone(), Instant::now());
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    };
+
+    // The first receiver runs, then goes away while the stream is on air.
+    let first_path = std::env::temp_dir().join(format!("livemix-reconnect-a-{}.flv", std::process::id()));
+    let mut first = receiver("30", &first_path);
+    std::thread::sleep(Duration::from_millis(300));
+    let output = Output::start_group(&[&destination], [320, 180], 25.0).unwrap();
+    feed(&output, &mut || false, Duration::from_secs(3));
+    assert!(!output.status().1, "the stream failed while the receiver was up: {:?}", output.status());
+    let _ = first.kill();
+    let _ = first.wait();
+    feed(&output, &mut || output.status().1, Duration::from_secs(20));
+    assert!(output.status().1, "the stream never noticed the receiver was gone: {:?}", output.status());
+    output.stop();
+
+    // The pause before the next try, then a new output reaches the receiver that came back.
+    let mut retry = crate::reconnect::Retry::default();
+    let wait = retry.failed(Instant::now());
+    assert_eq!(wait, Duration::from_secs(2));
+    let second_path = std::env::temp_dir().join(format!("livemix-reconnect-b-{}.flv", std::process::id()));
+    let mut second = receiver("1", &second_path);
+    std::thread::sleep(Duration::from_millis(300));
+    let output = Output::start_group(&[&destination], [320, 180], 25.0).unwrap();
+    feed(&output, &mut || second.try_wait().unwrap().is_some(), Duration::from_secs(15));
+    let bytes = std::fs::metadata(&second_path).map_or(0, |m| m.len());
+    output.stop();
+    let _ = second.kill();
+    let _ = second.wait();
+    let _ = std::fs::remove_file(&first_path);
+    let _ = std::fs::remove_file(&second_path);
+    assert!(bytes > 500, "nothing reached the receiver after the new start ({bytes} bytes)");
+}
+
 #[test]
 fn stream_diagnostics_redact_destinations_and_keys() {
     let line = "Connection failed: rtmps://user:pw@example.test/live/secret (secret)";

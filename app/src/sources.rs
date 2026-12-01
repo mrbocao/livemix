@@ -471,6 +471,13 @@ pub(crate) fn tile(ui: &mut egui::Ui, s: &mut Switcher, id: u32, number: usize, 
             if s.cfg.input_meter && inp.kind.has_audio() {
                 picture_audio_meter(&painter, r, inp.level);
             }
+            if inp.stale_secs > 0.0 {
+                // The picture on the card is the last one received: say so, so that nobody cuts to it.
+                let bar = egui::Rect::from_min_max(egui::pos2(r.left(), r.center().y - 9.0), egui::pos2(r.right(), r.center().y + 9.0));
+                painter.rect_filled(bar, 0.0, Color32::from_rgba_unmultiplied(0xc0, 0x10, 0x10, 215));
+                painter.text(bar.center(), egui::Align2::CENTER_CENTER, format!("NO PICTURE {:.0} s", inp.stale_secs),
+                    egui::FontId::proportional(11.0), Color32::WHITE);
+            }
             if playable {
                 let k = (inp.pos / inp.duration.max(0.01)).clamp(0.0, 1.0);
                 let bar = egui::Rect::from_min_size(egui::pos2(r.left(), r.bottom() - 3.0), Vec2::new(r.width() * k, 3.0));

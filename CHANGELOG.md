@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Input cards, and the Preview and Output title bars, now say **NO PICTURE n s** in red when a live input (camera, capture card, NDI, OMT, SRT or network source) has sent no new picture for 3 seconds. Before, a source that went quiet left its last picture on screen with nothing to say so, and an operator could cut to it believing it was live. Inputs that are paused, have no picture yet or already report a problem are left alone (a problem found with LiveCraft).
+- Streams and SRT outputs now reconnect by themselves. When the connection drops, the stream button stays on and the status reads "Connection lost. Reconnecting in N s (attempt M)…". LiveMix starts the output again after 2 s, then 5 s, then every 10 s until it works or you stop it; a connection that lasted 30 seconds starts the count again. Before, the stream stopped for good and stayed off the air until someone pressed Stream again (a problem found with LiveCraft). A wrong address or key also keeps retrying every 10 seconds; the log under the stream's setup shows why. Checked by `cargo test an_rtmp_stream_can_go_back -- --ignored`.
+
 ## 0.0.1-alpha.3 - 2026-11-29
 
 - Add a draft-based shortcut editor with named input selection, MIDI fader binding, explicit Save/Cancel, action testing and duplicate-trigger warnings. Learned MIDI shortcuts are scoped to their source controller on Windows and macOS; older shortcuts retain their any-device behavior.
