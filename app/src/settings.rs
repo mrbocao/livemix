@@ -848,7 +848,7 @@ pub(crate) fn settings_page(ui: &mut egui::Ui, s: &mut Switcher, graphics_adapte
                         ui.selectable_value(&mut s.cfg.decoder_deinterlace, index as u8, tr(ui, method));
                     }
                 });
-            ui.label(RichText::new(tr(ui, "Applies to interlaced video files and playlists. FFmpeg and FFprobe are required.")).color(TEXT_DIM));
+            ui.label(RichText::new(tr(ui, "Applies to interlaced video files, playlists and SRT inputs (SRT inputs read it when they connect). Only pictures the decoder flags as interlaced are changed. FFmpeg and FFprobe are required.")).color(TEXT_DIM));
             #[cfg(windows)]
             directshow_settings(ui, &mut s.cfg.directshow);
         }
@@ -946,6 +946,8 @@ pub(crate) fn settings_page(ui: &mut egui::Ui, s: &mut Switcher, graphics_adapte
         }
         13 => {
             ui.label("Commands: Preview 2, Cut, Fade 500, Wait 1000. One command per line.");
+            ui.label(RichText::new("For decisions, start with the line // rhai and write Rhai: if program() == 2 { overlay(1); } else { cut(); }. Calls: cut() fade(ms) preview(n) overlay(n) sleep(ms) command(\"Name\", args…) log(text); reads: program() preview() recording() streaming() inputs() input_name(n).")
+                .size(11.0).color(TEXT_DIM));
             ui.add(egui::TextEdit::multiline(&mut s.script).code_editor().desired_rows(9));
             ui.horizontal(|ui| {
                 if ui.button("Run").clicked() {

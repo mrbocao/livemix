@@ -197,6 +197,42 @@ pub fn discover() -> Result<Vec<String>, String> {
     }
 }
 
+/// The finder that stays running for the life of the program, as a handle. Its calls are not
+/// documented as safe from several threads at once, so they are made under the lock.
+static FINDER: Mutex<Option<usize>> = Mutex::new(None);
+
+/// The address discovery has for the source called `name`, waiting up to `wait` for it to appear.
+/// `None` leaves the receiver to resolve the name by itself, as before.
+fn find_address(api: &Api, name: &CStr, stop: &std::sync::atomic::AtomicBool, wait: Duration) -> Option<CString> {
+    let deadline = Instant::now() + wait;
+    loop {
+        {
+            let mut finder = FINDER.lock().ok()?;
+            if finder.is_none() {
+                let find = unsafe { (api.find_create)(&FindSettings { show_local: true, groups: null(), extra_ips: null() }) };
+                if find.is_null() { return None; }
+                *finder = Some(find as usize);
+            }
+            let find = (*finder)? as Handle;
+            unsafe {
+                let mut len = 0;
+                let sources = (api.find_sources)(find, &mut len);
+                if !sources.is_null() {
+                    // The pointers are only valid until the next call: copy what is needed now.
+                    for source in std::slice::from_raw_parts(sources, len as usize) {
+                        if !source.name.is_null() && CStr::from_ptr(source.name) == name && !source.address.is_null() {
+                            return Some(CStr::from_ptr(source.address).to_owned());
+                        }
+                    }
+                }
+                (api.find_wait)(find, 150);
+            }
+        }
+        if Instant::now() >= deadline || stop.load(Relaxed) { return None; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 pub fn record_tool() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("LIVEMIX_NDI_RECORD").map(PathBuf::from) {
         return (path.is_absolute() && path.is_file()).then_some(path);
@@ -321,9 +357,14 @@ pub fn thumbnail(shared: Arc<Shared>, name: &str) -> Result<(), String> {
 fn receive(shared: &Shared, name: &str, thumbnail: bool) -> Result<(), String> {
     let api = api()?;
     let name = CString::new(name).map_err(|_| "Invalid NDI source name")?;
+    // A receiver given only a name relies on discovery to resolve it. In a reopened project no
+    // finder had run (it only did when the source list was opened), so on networks without mDNS
+    // (sources found through extra IP addresses) the input stayed black.
+    *shared.status.lock().unwrap() = "Looking for the NDI source…".into();
+    let address = find_address(api, &name, &shared.stop, Duration::from_secs(5));
     unsafe {
         let recv = (api.recv_create)(&ReceiveSettings {
-            source: Source { name: name.as_ptr(), address: null() },
+            source: Source { name: name.as_ptr(), address: address.as_ref().map_or(null(), |address| address.as_ptr()) },
             color_format: 0, bandwidth: if thumbnail { 0 } else { 100 }, allow_fields: false, receiver_name: null(),
         });
         if recv.is_null() { return Err("Could not open NDI source".into()); }

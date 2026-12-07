@@ -1740,6 +1740,9 @@ pub struct Settings {
     pub rec_second_codec: crate::media::RecordFormat,
     pub rec_second_source: usize,
     pub rec_second_mbps: u32,
+    /// Constant quality of each recording, 1 to 100; 0 records at the bit rate above.
+    pub rec_quality: u8,
+    pub rec_second_quality: u8,
     /// MultiCorder (frmMultiCorder): folder ("Change Recording Folder"), video bit rate, new file every.
     pub mc_folder: String,
     pub mc_mbps: u32,
@@ -1803,7 +1806,8 @@ impl Default for Settings {
             ffmpeg_extensions: String::new(),
             ffmpeg_all_files: false,
             ffmpeg_hardware: true,
-            decoder_deinterlace: 0,
+            // BWDIF changes only pictures flagged as interlaced, so it is safe to leave on.
+            decoder_deinterlace: 1,
             directshow: Default::default(),
             record_audio: [true; 3],
             production_clock: true,
@@ -1863,6 +1867,8 @@ impl Default for Settings {
             rec_second_codec: Default::default(),
             rec_second_source: 0,
             rec_second_mbps: crate::media::DEFAULT_MBPS,
+            rec_quality: 0,
+            rec_second_quality: 0,
             mc_folder: String::new(),
             mc_mbps: crate::media::DEFAULT_MBPS,
             mc_split_min: 0,
@@ -2126,6 +2132,8 @@ impl Switcher {
             format!("rec_second_codec={}", c.rec_second_codec.key()),
             format!("rec_second_source={}", c.rec_second_source),
             format!("rec_second_mbps={}", c.rec_second_mbps),
+            format!("rec_quality={}", c.rec_quality),
+            format!("rec_second_quality={}", c.rec_second_quality),
             format!("mc_folder={}", c.mc_folder),
             format!("mc_mbps={}", c.mc_mbps),
             format!("mc_split_min={}", c.mc_split_min),
@@ -2316,6 +2324,8 @@ impl Switcher {
                 "rec_second_codec" => c.rec_second_codec = crate::media::RecordFormat::parse(v),
                 "rec_second_source" => c.rec_second_source = v.parse::<usize>().unwrap_or(0).min(OUTPUT_COUNT - 1),
                 "rec_second_mbps" => c.rec_second_mbps = v.parse().unwrap_or(crate::media::DEFAULT_MBPS).clamp(1, 100),
+                "rec_quality" => c.rec_quality = v.parse::<u8>().unwrap_or(0).min(100),
+                "rec_second_quality" => c.rec_second_quality = v.parse::<u8>().unwrap_or(0).min(100),
                 "mc_folder" => c.mc_folder = v.to_string(),
                 "mc_mbps" => c.mc_mbps = v.parse().unwrap_or(crate::media::DEFAULT_MBPS).clamp(1, 100),
                 "mc_split_min" => c.mc_split_min = v.parse().unwrap_or(0),
@@ -2553,6 +2563,13 @@ impl Switcher {
 
     pub fn notice(&mut self, text: &str) {
         self.notify(text);
+    }
+
+    /// A notice about something that stopped working: it stays long enough to be read by an
+    /// operator who was looking elsewhere.
+    pub fn alert(&mut self, text: &str) {
+        self.notify(text);
+        self.notice_until = self.now + 30.0;
     }
 
     pub fn demo() -> Self {
@@ -4028,7 +4045,13 @@ impl Switcher {
                     (Ok(()), _) => format!("Preset opened: {}", path.display()),
                 });
             }
-            Err(error) => self.notify(&format!("Could not open preset: {error}")),
+            Err(error) => {
+                // Name the file and keep the message long enough to be read: the desk on screen
+                // is still the previous one, and recording it believing otherwise is easy.
+                let name = path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+                self.notify(&format!("Could not open {name}: {error}. The previous project is still shown."));
+                self.notice_until = self.now + 30.0;
+            }
         }
     }
 

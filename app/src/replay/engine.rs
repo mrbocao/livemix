@@ -860,7 +860,7 @@ impl App {
             let fps = setup.fps.unwrap_or(self.record_format.1 as f32);
             replay.current_uses_hardware = setup.hardware_encoding && !replay.software_fallback;
             let options = media::RecOpts { mbps: setup.mbps.clamp(1, 100), size: Some((w, h)),
-                fps, hw: replay.current_uses_hardware, format: media::RecordFormat::parse(&setup.codec), audio: true };
+                fps, hw: replay.current_uses_hardware, format: media::RecordFormat::parse(&setup.codec), audio: true, quality: None };
             let origin = Instant::now();
             let mut seen = std::collections::HashSet::new();
             let mut unavailable = Vec::new();

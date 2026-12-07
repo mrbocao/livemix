@@ -58,6 +58,33 @@ fn parse_video_metadata(bytes: &[u8]) -> Option<VideoMetadata> {
     Some(VideoMetadata { fps, duration_ms, download })
 }
 
+/// The FFmpeg filter for the Decoders setting: 1 is BWDIF and 2 YADIF. Both change only the
+/// frames the decoder flags as interlaced, so progressive pictures pass untouched and the setting
+/// can stay on for a show that mixes both.
+pub(crate) fn deinterlace_filter(method: u8) -> Option<&'static str> {
+    match method {
+        1 => Some("bwdif=mode=send_frame:deint=interlaced"),
+        2 => Some("yadif=mode=send_frame:deint=interlaced"),
+        _ => None,
+    }
+}
+
+/// The Decoders deinterlacing setting as network inputs read it when they connect.
+static STREAM_DEINTERLACE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(crate) fn set_stream_deinterlace(method: u8) { STREAM_DEINTERLACE.store(method, Relaxed); }
+
+pub(crate) fn stream_deinterlace() -> Option<&'static str> { deinterlace_filter(STREAM_DEINTERLACE.load(Relaxed)) }
+
+#[cfg(test)]
+#[test]
+fn deinterlacing_touches_only_flagged_frames() {
+    assert_eq!(deinterlace_filter(0), None);
+    assert!(deinterlace_filter(1).unwrap().starts_with("bwdif") && deinterlace_filter(2).unwrap().starts_with("yadif"));
+    for method in [1, 2] { assert!(deinterlace_filter(method).unwrap().ends_with("deint=interlaced")); }
+    assert_eq!(deinterlace_filter(9), None);
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn play(shared: &Shared, path: &str, deinterlace: u8) {
     play_configured(shared, path, deinterlace, false, None);
@@ -89,11 +116,7 @@ pub(crate) fn play_configured(shared: &Shared, path: &str, deinterlace: u8, hard
             filters.push("hwdownload");
             filters.push(if format == "p010le" { "format=p010le" } else { "format=nv12" });
         }
-        match deinterlace {
-            1 => filters.push("bwdif=mode=send_frame:deint=interlaced"),
-            2 => filters.push("yadif=mode=send_frame:deint=interlaced"),
-            _ => {}
-        }
+        if let Some(filter) = deinterlace_filter(deinterlace) { filters.push(filter); }
         if !filters.is_empty() { cmd.args(["-vf", &filters.join(",")]); }
         let mut count = 0;
         let mut next_position = position as f64;
@@ -273,8 +296,13 @@ pub(crate) fn record(path: &str, rx: Receiver<RecFrame>, status: &Mutex<String>,
     } else { profile.video };
     let mut cmd = crate::stream::command();
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "matroska", "-i", "pipe:0",
-        "-map", "0:v:0", "-vf", &format!("scale={}:{}", size.0, size.1), "-pix_fmt", profile.pixel, "-c:v", encoder]);
-    if profile.bitrate { cmd.args(["-b:v", &bitrate]); }
+        "-map", "0:v:0", "-vf", &picture_filter(size, profile.pixel), "-pix_fmt", profile.pixel, "-c:v", encoder]);
+    cmd.args(colour_tags(profile.pixel));
+    // Constant quality where the encoder has such a mode; otherwise the bit rate, as before.
+    let quality = opts.quality.filter(|_| profile.bitrate && index.is_none())
+        .map(|quality| crate::media_common::ffmpeg_quality_args(encoder, quality)).unwrap_or_default();
+    if !quality.is_empty() { cmd.args(&quality); }
+    else if profile.bitrate { cmd.args(["-b:v", &bitrate]); }
     if opts.audio {
         cmd.args(["-map", "0:a:0", "-c:a", profile.audio]);
         if !profile.audio.starts_with("pcm") { cmd.args(["-b:a", "192k"]); }
@@ -413,7 +441,8 @@ fn record_run(plan: &PiecePlan, rx: &Receiver<RecFrame>, status: &Mutex<String>,
     let pad = first_slot - first_piece * pieces.frames;
     let mut cmd = crate::stream::command();
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "matroska", "-i", "pipe:0",
-        "-map", "0:v:0", "-vf", &format!("scale={}:{}", size.0, size.1), "-pix_fmt", profile.pixel, "-c:v", encoder]);
+        "-map", "0:v:0", "-vf", &picture_filter(size, profile.pixel), "-pix_fmt", profile.pixel, "-c:v", encoder]);
+    cmd.args(colour_tags(profile.pixel));
     if profile.bitrate { cmd.args(["-b:v", &bitrate]); }
     if opts.audio {
         cmd.args(["-map", "0:a:0", "-c:a", profile.audio]);
@@ -655,6 +684,64 @@ fn high_resolution_ffmpeg_plays_and_seeks_with_d3d11va() {
     let _ = std::fs::remove_file(path);
     assert!(decoder.starts_with("FFmpeg · D3D11VA"), "{decoder} / {}", shared.status.lock().unwrap());
     assert_eq!(shared.pos_ms.load(Relaxed), 1000);
+}
+
+/// Delivery codecs get BT.709 YUV and tags; RGB profiles are left alone and Motion JPEG keeps the
+/// full-range BT.601 that JPEG pictures are read with.
+fn delivery_yuv(pixel: &str) -> bool { pixel.starts_with("yuv") && !pixel.starts_with("yuvj") }
+
+fn picture_filter((width, height): (u32, u32), pixel: &str) -> String {
+    if delivery_yuv(pixel) { crate::stream::bt709_filter(Some((width, height)), false, pixel) }
+    else { format!("scale={width}:{height}") }
+}
+
+fn colour_tags(pixel: &str) -> &'static [&'static str] {
+    if delivery_yuv(pixel) { &crate::stream::BT709_TAGS } else { &[] }
+}
+
+/// Encodes pure red through the filter and tags the recorders and streams use, and checks that the
+/// file holds BT.709 values and says so.
+#[cfg(test)]
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn recorded_colours_are_bt709_and_say_so() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("livemix-709-{}.mp4", std::process::id()));
+    let mut cmd = crate::stream::command();
+    cmd.args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", "320x180", "-r", "25", "-i", "pipe:0",
+        "-vf", &picture_filter((320, 180), "yuv420p"), "-pix_fmt", "yuv420p", "-c:v", "libx264", "-qp", "0"])
+        .args(colour_tags("yuv420p")).arg(&path).stdin(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let red = [0u8, 0, 255, 255].repeat(320 * 180);
+    for _ in 0..5 { child.stdin.as_mut().unwrap().write_all(&red).unwrap(); }
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    let probe = crate::audio::ffprobe_command().args(["-v", "error", "-select_streams", "v:0", "-show_entries",
+        "stream=color_space,color_primaries,color_transfer,color_range", "-of", "default=nw=1"]).arg(&path).output().unwrap();
+    let tags = String::from_utf8_lossy(&probe.stdout).into_owned();
+    for expected in ["color_space=bt709", "color_primaries=bt709", "color_transfer=bt709", "color_range=tv"] {
+        assert!(tags.contains(expected), "{expected} missing in {tags}");
+    }
+    let raw = crate::stream::command().args(["-v", "error", "-i"]).arg(&path)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"]).output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    let (y, u, v) = (raw.stdout[0], raw.stdout[320 * 180], raw.stdout[320 * 180 + 160 * 90]);
+    // BT.709 limited-range red is Y 63, Cb 102, Cr 240; BT.601 would give Y 81, Cb 90.
+    assert!(y.abs_diff(63) <= 2 && u.abs_diff(102) <= 2 && v.abs_diff(240) <= 2, "Y {y} U {u} V {v}");
+}
+
+#[cfg(test)]
+#[test]
+fn only_delivery_yuv_gets_the_bt709_conversion() {
+    assert!(picture_filter((1280, 720), "yuv420p").contains("out_color_matrix=bt709"));
+    assert!(picture_filter((1280, 720), "yuv422p10le").contains("format=yuv422p10le"));
+    assert_eq!(picture_filter((1280, 720), "yuvj422p"), "scale=1280:720");
+    assert_eq!(picture_filter((1280, 720), "gbrp"), "scale=1280:720");
+    assert!(colour_tags("yuvj422p").is_empty() && !colour_tags("yuv420p").is_empty());
+    let boxed = crate::stream::bt709_filter(Some((640, 360)), true, "yuv420p");
+    assert!(boxed.contains("force_original_aspect_ratio=decrease") && boxed.contains("pad=640:360"));
+    assert!(boxed.find("format=yuv420p") < boxed.find("pad="), "{boxed}");
+    assert!(crate::stream::bt709_filter(None, true, "yuv420p").starts_with("scale=out_color_matrix=bt709"));
 }
 
 /// Frame times (seconds) and keyframe flags of a file's video, from FFprobe.

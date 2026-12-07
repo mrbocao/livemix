@@ -97,11 +97,17 @@ impl App {
                 }
                 chain.push(Arc::clone(&hosted.run));
             }
-            let signature: Vec<usize> = chain.iter().map(|run| Arc::as_ptr(run) as usize).collect();
-            if self.clap.applied.get(&input.id) == Some(&signature) || (signature.is_empty() && !self.clap.applied.contains_key(&input.id)) {
-                continue;
-            }
             let Some(shared) = self.media.get(&input.id).and_then(|slot| slot.shared.as_ref()) else { continue };
+            // The chain and the audio buffer it was given to: an input that is reopened (a new
+            // device, URL or restart) gets a new buffer, which has no plug-ins yet.
+            let mut signature: Vec<usize> = vec![Arc::as_ptr(shared) as usize];
+            signature.extend(chain.iter().map(|run| Arc::as_ptr(run) as usize));
+            let nothing = chain.is_empty();
+            match self.clap.applied.get(&input.id) {
+                Some(applied) if *applied == signature => continue,
+                None if nothing => continue,
+                _ => {}
+            }
             if let Ok(mut buffer) = shared.audio.lock() {
                 buffer.set_plugins(chain);
                 self.clap.applied.insert(input.id, signature);

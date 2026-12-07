@@ -66,6 +66,8 @@ pub const HARDWARE_ENCODER_LABEL: &str = if cfg!(target_os = "macos") {
 pub struct Output {
     frames: mpsc::SyncSender<(NetworkFrame, crate::audio::Packet, std::time::Instant)>,
     state: Arc<Mutex<State>>,
+    /// Pictures the encoder was too slow to take.
+    dropped: Arc<std::sync::atomic::AtomicU64>,
 }
 
 struct State {
@@ -192,6 +194,29 @@ pub(crate) fn hardware_encoder(hevc: bool, [width, height]: [u32; 2], (n, d): (u
     })
 }
 
+/// Output options that say in the file that its colours are BT.709, limited range.
+pub(crate) const BT709_TAGS: [&str; 8] = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+    "-color_range", "tv"];
+
+/// The filter that turns LiveMix's RGB pictures into BT.709 YUV of the encoder's pixel format.
+/// Without it FFmpeg converts with the standard-definition BT.601 matrix and says nothing about it,
+/// while players and platforms read HD as BT.709, so reds and greens came out shifted.
+/// `size` scales the picture, `letterbox` keeps its shape inside that size with black around it.
+/// The `format` step must follow the scale in the same chain, or FFmpeg converts later with 601.
+pub(crate) fn bt709_filter(size: Option<(u32, u32)>, letterbox: bool, pixel: &str) -> String {
+    let scale = match size {
+        Some((width, height)) if letterbox =>
+            format!("scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2:"),
+        Some((width, height)) => format!("scale={width}:{height}:"),
+        None => "scale=".to_owned(),
+    };
+    let pad = match size {
+        Some((width, height)) if letterbox => format!(",pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"),
+        _ => String::new(),
+    };
+    format!("{scale}out_color_matrix=bt709:out_range=tv,format={pixel}{pad},setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv")
+}
+
 pub(crate) fn hardware_only(cmd: &mut Command, encoder: &str) {
     if encoder.ends_with("_videotoolbox") { cmd.args(["-allow_sw", "0"]); }
 }
@@ -251,12 +276,17 @@ impl Output {
                 state.log(message);
             }
         });
-        Self { frames, state }
+        Self { frames, state, dropped: Arc::default() }
     }
 
     pub fn submit_audio(&self, frame: NetworkFrame, audio: crate::audio::Packet, captured: std::time::Instant) {
-        let _ = self.frames.try_send((frame, audio, captured));
+        if self.frames.try_send((frame, audio, captured)).is_err() {
+            self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
+
+    /// Pictures dropped because the encoder could not keep up.
+    pub fn dropped(&self) -> u64 { self.dropped.load(std::sync::atomic::Ordering::Relaxed) }
 
     pub fn status(&self) -> (String, bool) {
         let state = self.state.lock().unwrap();
@@ -317,11 +347,10 @@ fn run(state: &Arc<Mutex<State>>, receive: mpsc::Receiver<(NetworkFrame, crate::
         cmd.args(["-preset", "veryfast", "-tune", "zerolatency"]);
     }
     hardware_only(&mut cmd, encoder);
-    if let Some([width, height]) = encoding.resolution {
-        cmd.args(["-vf", &format!("scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2")]);
-    }
+    let filter = bt709_filter(encoding.resolution.map(|[width, height]| (width, height)), true, "yuv420p");
+    cmd.args(["-vf", &filter]);
     if encoding.muxer == "tee" { cmd.args(["-flags", "+global_header", "-use_fifo", "1"]); }
-    cmd.args(["-pix_fmt", "yuv420p"]).args(video_options)
+    cmd.args(["-pix_fmt", "yuv420p"]).args(BT709_TAGS).args(video_options)
         .args(["-c:a", "aac", "-ac", "2", "-ar", &encoding.audio_rate.to_string(), "-b:a", &format!("{}k", encoding.audio_kbps.clamp(32, 384)),
         "-rw_timeout", "5000000", "-flush_packets", "1", "-f", encoding.muxer, &encoding.url]);
     state_lock.log(format!("Starting {encoder}, {bitrate} video, AAC stereo at {} Hz and {} kbps",
@@ -467,6 +496,73 @@ fn rtmp_loopback(count: usize, hevc: bool, youtube: bool) {
         assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), if youtube { "44100" } else { "48000" });
         let _ = std::fs::remove_file(path);
     }
+}
+
+/// Starts the same show six times, each a few milliseconds off the picture ticks, and measures where
+/// the first flash and the first beep land in what a receiver gets. LiveCraft found its lip-sync
+/// was set at random by the moment its output started; this reports the spread here.
+#[test]
+#[ignore = "requires an FFmpeg build with RTMP listen support"]
+fn stream_lip_sync_does_not_depend_on_when_it_starts() {
+    use std::time::Instant;
+    let frame = |white: bool| NetworkFrame {
+        pixels: Arc::new([if white { 250 } else { 5 }, if white { 250 } else { 5 }, if white { 250 } else { 5 }, 255].repeat(320 * 180)),
+        width: 320, height: 180,
+    };
+    let (dark, light) = (frame(false), frame(true));
+    let silence: crate::audio::Packet = vec![[0i16; 2]; 1920].into();
+    let tone = crate::audio::test_tone(1920);
+    let mut offsets = Vec::new();
+    for run in 0..6u64 {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        drop(socket);
+        let url = format!("rtmp://127.0.0.1:{port}/live/test");
+        let path = std::env::temp_dir().join(format!("livemix-sync-{}-{run}.flv", std::process::id()));
+        let mut receiver = command().args(["-hide_banner", "-loglevel", "error", "-y", "-listen", "1", "-i", &url,
+            "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-t", "5", "-f", "flv"])
+            .arg(&path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        // The picture ticks run from `epoch`; the output starts `run * 7` ms after one of them.
+        let epoch = Instant::now() + Duration::from_millis(50);
+        std::thread::sleep(epoch.saturating_duration_since(Instant::now()) + Duration::from_millis(run * 7));
+        let destination = Destination { url, quality: 4, ..Default::default() };
+        let output = Output::start_group(&[&destination], [320, 180], 25.0).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut slot = 0u64;
+        while Instant::now() < deadline && receiver.try_wait().unwrap().is_none() {
+            let at = epoch + Duration::from_millis(slot * 40);
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            // The flash and the beep start together at slot 75 (3 s) and last 6 slots.
+            let on = (75..81).contains(&slot);
+            output.submit_audio(if on { light.clone() } else { dark.clone() }, if on { tone.clone() } else { silence.clone() }, at);
+            slot += 1;
+        }
+        output.stop();
+        let _ = receiver.kill();
+        let _ = receiver.wait();
+        // First bright picture, by its time in the file.
+        let info = command().args(["-hide_banner", "-i"]).arg(&path)
+            .args(["-vf", "scale=1:1,format=gray,showinfo", "-an", "-f", "null", "-"]).output().unwrap();
+        let text = String::from_utf8_lossy(&info.stderr).into_owned();
+        let flash = text.lines().filter(|line| line.contains("pts_time:")).find_map(|line| {
+            let time: f64 = line.split("pts_time:").nth(1)?.split_whitespace().next()?.parse().ok()?;
+            let mean: f64 = line.split("mean:[").nth(1)?.split(']').next()?.split_whitespace().next()?.parse().ok()?;
+            (mean > 150.0).then_some(time * 1000.0)
+        });
+        // First sample of the beep, in the same clock.
+        let sound = command().args(["-v", "error", "-i"]).arg(&path)
+            .args(["-vn", "-ar", "48000", "-ac", "2", "-f", "s16le", "pipe:1"]).output().unwrap().stdout;
+        let beep = sound.chunks_exact(4).position(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 1600)
+            .map(|index| index as f64 / 48.0);
+        let _ = std::fs::remove_file(&path);
+        let (flash, beep) = (flash.expect("no flash in the file"), beep.expect("no beep in the file"));
+        println!("start +{} ms: flash {flash:.0} ms, beep {beep:.0} ms, sound minus picture {:+.0} ms", run * 7, beep - flash);
+        offsets.push(beep - flash);
+    }
+    let (low, high) = offsets.iter().fold((f64::MAX, f64::MIN), |(low, high), v| (low.min(*v), high.max(*v)));
+    println!("spread over six starts: {:.0} ms ({low:+.0} to {high:+.0})", high - low);
+    assert!(high - low <= 25.0, "the offset depends on when the output starts: {offsets:?}");
 }
 
 /// A stream whose receiver disappears reports a failure, and a new output on the same address

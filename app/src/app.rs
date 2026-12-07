@@ -77,6 +77,19 @@ impl App {
             }
         }
         s.add_dialog.kind = AddKind::Camera;
+        // Testing aid for screenshots: LIVEMIX_TEST_TRANSITION="<effect 0-18>,<progress 0-100>"
+        // freezes a transition part-way, so that each effect can be looked at.
+        if let Ok(spec) = std::env::var("LIVEMIX_TEST_TRANSITION") {
+            let mut parts = spec.split(',');
+            if let (Some(index), Some(percent)) = (parts.next().and_then(|v| v.trim().parse::<usize>().ok()),
+                parts.next().and_then(|v| v.trim().parse::<f32>().ok()))
+            {
+                if let Some(effect) = ALL_EFFECTS.get(index).copied() {
+                    s.start_transition(effect, 2000);
+                    if let Some(trans) = &mut s.trans { trans.manual = true; trans.progress = FULL * percent / 100.0; }
+                }
+            }
+        }
         // Testing aid: LIVEMIX_OPEN=settings / add opens that window at start.
         match std::env::var("LIVEMIX_OPEN").unwrap_or_default().as_str() {
             "settings" => {
@@ -343,6 +356,7 @@ impl App {
     pub(crate) fn update_media(&mut self, ctx: &egui::Context, video_due: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         let now = ctx.input(|i| i.time);
+        crate::ffmpeg_media::set_stream_deinterlace(self.s.cfg.decoder_deinterlace);
         let picture_time = self.video_clock.picture_time;
         let display_sources: Vec<_> = self.s.cfg.outputs.iter().zip(&self.s.external)
             .filter(|(_, window)| window.open).map(|(route, _)| route.source)
@@ -672,7 +686,7 @@ impl App {
                             let rec = multi.entry(inp.id).or_insert_with(|| {
                                 multi_started.insert(inp.id, now);
                                 let p = rec_dir(&mc_dir).join(format!("{}.{}", media::recording_name(&safe_name(&inp.title)), mc_format.extension()));
-                                media::Recorder::start_opts(p.to_string_lossy().to_string(), media::RecOpts { mbps: mc_mbps, size: None, fps: mc_fps, hw: mc_hw, format: mc_format, audio: mc_audio })
+                                media::Recorder::start_opts(p.to_string_lossy().to_string(), media::RecOpts { mbps: mc_mbps, size: None, fps: mc_fps, hw: mc_hw, format: mc_format, audio: mc_audio, quality: None })
                             });
                             let at = Instant::now();
                             let nominal = (f64::from(audio::RATE) / f64::from(mc_fps)).round() as usize;
@@ -1153,7 +1167,8 @@ impl App {
                 let at = Instant::now();
                 let nominal = (f64::from(audio::RATE) / self.record_format.1).round() as usize;
                 let (end, count) = self.window_audio.window(at, nominal);
-                let audio = self.mix_audio(SRC_OUTPUT, end, count);
+                // Its own limiter state: another reader of the Master mix would otherwise share it.
+                let audio = self.mix_audio_site(SRC_OUTPUT, 2, end, count);
                 media::Recorder::push_group_audio(&recorders, px, w, h, at, false, audio);
             }
         }

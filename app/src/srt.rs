@@ -122,9 +122,13 @@ fn receive_once(shared: &Shared, url: &str) -> Result<(), String> {
     // A single demuxer keeps SRT video and audio on the same connection. The tee
     // leaves the video pipe running when a sender has no audio track.
     let outputs = format!("[select=v:f=image2pipe]pipe:1|[select=a:f=s16le:onfail=ignore]tcp://{audio_address}");
-    let mut child = crate::stream::command().args(["-hide_banner", "-loglevel", "error", "-nostdin",
+    let mut command = crate::stream::command();
+    command.args(["-hide_banner", "-loglevel", "error", "-nostdin",
         "-rw_timeout", "5000000", "-analyzeduration", "750000", "-probesize", "262144", "-f", "mpegts", "-i", url,
-        "-map", "0:v:0", "-map", "0:a:0?", "-threads:v", "1", "-c:v", "bmp", "-pix_fmt", "bgra",
+        "-map", "0:v:0", "-map", "0:a:0?", "-threads:v", "1"]);
+    // Interlaced sources (SDI cameras, broadcast feeds) would show combing on movement.
+    if let Some(filter) = crate::ffmpeg_media::stream_deinterlace() { command.args(["-vf", filter]); }
+    let mut child = command.args(["-c:v", "bmp", "-pix_fmt", "bgra",
         "-c:a", "pcm_s16le", "-ac", "2", "-ar", "48000", "-f", "tee", &outputs])
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
         .map_err(|e| format!("Could not start the SRT receiver: {e}"))?;
@@ -208,6 +212,8 @@ pub(crate) fn read_frame(pipe: &mut impl Read) -> Option<Frame> {
 fn srt_video_loopback() {
     use crate::program::NetworkFrame;
     use std::time::Instant;
+    // The receiver runs with the Decoders deinterlacing on, as it is by default.
+    crate::ffmpeg_media::set_stream_deinterlace(1);
     for (hevc, listen_on_output) in [(false, false), (true, true)] {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = socket.local_addr().unwrap().port();
@@ -244,4 +250,115 @@ fn srt_video_loopback() {
         assert!(level >= 0.05, "SRT stereo audio was not received");
         assert!(frame.rgba[0] > 145 && frame.rgba[2] < 55, "color {:?}", &frame.rgba[..4]);
     }
+}
+
+/// Where the flash and the beep of a network input land when they were sent together. LiveCraft
+/// found its network inputs played sound 30 to 340 ms off the picture, depending on how the sender
+/// packed its data; this measures what an SRT input of LiveMix hands to the mixer, over three
+/// fresh connections.
+#[test]
+#[ignore = "requires FFmpeg with libsrt and an available local UDP port"]
+fn srt_input_keeps_flash_and_beep_together() {
+    use crate::program::NetworkFrame;
+    use std::time::Instant;
+    let frame = |white: bool| NetworkFrame {
+        pixels: Arc::new([if white { 250 } else { 5 }, if white { 250 } else { 5 }, if white { 250 } else { 5 }, 255].repeat(320 * 180)),
+        width: 320, height: 180,
+    };
+    let (dark, light) = (frame(false), frame(true));
+    let silence: crate::audio::Packet = vec![[0i16; 2]; 1920].into();
+    let tone = crate::audio::test_tone(1920);
+    let mut offsets = Vec::new();
+    for run in 0..3 {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        drop(socket);
+        let mut config = Settings::default();
+        config.connection.port = port;
+        config.connection.listen = false;
+        config.connection.passphrase = "test SRT&2026".into();
+        config.connection.key_bytes = 32;
+        let mut receiver = config.connection.clone();
+        receiver.listen = true;
+        let shared = Arc::new(Shared::default());
+        let state = shared.clone();
+        let worker = std::thread::spawn(move || run_capture(state, receiver));
+        std::thread::sleep(Duration::from_millis(400));
+        let output = crate::stream::Output::start_srt(&config, [320, 180], 25.0).unwrap();
+        let epoch = Instant::now();
+        let (mut flash, mut beep) = (None, None);
+        let mut last_seq = 0;
+        let mut slot = 0u64;
+        let deadline = epoch + Duration::from_secs(16);
+        while Instant::now() < deadline && (flash.is_none() || beep.is_none()) && !output.status().1 {
+            // The flash and the beep leave together at slot 100 (4 s) and last 6 slots.
+            let at = epoch + Duration::from_millis(slot * 40);
+            let on = (100..106).contains(&slot);
+            output.submit_audio(if on { light.clone() } else { dark.clone() }, if on { tone.clone() } else { silence.clone() }, at);
+            slot += 1;
+            // Watch what the receiver has until the next slot: when a white picture and a sound
+            // above the noise are first there.
+            while Instant::now() < epoch + Duration::from_millis(slot * 40) {
+                let seq = shared.seq.load(Relaxed);
+                if seq != last_seq && flash.is_none() {
+                    last_seq = seq;
+                    if shared.frame.lock().unwrap().as_ref().is_some_and(|f| f.rgba[0] > 200 && f.rgba[1] > 200) && slot > 90 {
+                        flash = Some(Instant::now());
+                    }
+                }
+                if beep.is_none() && slot > 90 && crate::audio::input_peak((&shared, false, 1.0), Instant::now()) > 0.05 {
+                    beep = Some(Instant::now());
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        shared.stop.store(true, Relaxed);
+        output.stop();
+        worker.join().unwrap();
+        let (flash, beep) = (flash.expect("no flash reached the input"), beep.expect("no beep reached the input"));
+        let offset = if beep >= flash { beep.duration_since(flash).as_secs_f64() * 1000.0 } else { -(flash.duration_since(beep).as_secs_f64() * 1000.0) };
+        println!("connection {run}: flash at {:.0} ms, beep at {:.0} ms, sound minus picture {offset:+.0} ms",
+            flash.duration_since(epoch).as_secs_f64() * 1000.0, beep.duration_since(epoch).as_secs_f64() * 1000.0);
+        offsets.push(offset);
+    }
+    let (low, high) = offsets.iter().fold((f64::MAX, f64::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+    println!("spread over three connections: {:.0} ms ({low:+.0} to {high:+.0})", high - low);
+    assert!(offsets.iter().all(|offset| offset.abs() <= 120.0), "the sound is far from the picture: {offsets:?}");
+}
+
+/// Feeds an SRT input for 100 seconds so that its memory can be watched from outside (a reader
+/// of LiveCraft's grew about 20 MB a minute per network input). Run it alone:
+/// `cargo test srt_input_runs_for_a_while -- --ignored` and sample the test process.
+#[test]
+#[ignore = "a long run for watching memory from outside; requires FFmpeg with libsrt"]
+fn srt_input_runs_for_a_while() {
+    use crate::program::NetworkFrame;
+    use std::time::Instant;
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    drop(socket);
+    let mut config = Settings::default();
+    config.connection.port = port;
+    config.connection.listen = false;
+    let mut receiver = config.connection.clone();
+    receiver.listen = true;
+    let shared = Arc::new(Shared::default());
+    let state = shared.clone();
+    let worker = std::thread::spawn(move || run_capture(state, receiver));
+    std::thread::sleep(Duration::from_millis(400));
+    let output = crate::stream::Output::start_srt(&config, [1280, 720], 25.0).unwrap();
+    let frame = NetworkFrame { pixels: Arc::new([20, 55, 180, 255].repeat(1280 * 720)), width: 1280, height: 720 };
+    let tone = crate::audio::test_tone(1920);
+    let epoch = Instant::now();
+    let mut slot = 0u64;
+    while epoch.elapsed() < Duration::from_secs(100) && !output.status().1 {
+        let at = epoch + Duration::from_millis(slot * 40);
+        std::thread::sleep(at.saturating_duration_since(Instant::now()));
+        output.submit_audio(frame.clone(), tone.clone(), at);
+        slot += 1;
+    }
+    println!("pictures received: {}", shared.seq.load(Relaxed));
+    shared.stop.store(true, Relaxed);
+    output.stop();
+    worker.join().unwrap();
 }

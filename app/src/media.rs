@@ -1025,6 +1025,17 @@ unsafe fn replay_encoding(fps: f32) -> Res<IMFAttributes> {
     Ok(a)
 }
 
+/// Encoder properties for a constant-quality recording: the encoder holds a quality level (1 to
+/// 100) instead of a bit rate. An encoder without the mode makes the caller keep the bit rate.
+unsafe fn quality_encoding(quality: u8) -> Res<IMFAttributes> {
+    let mut a: Option<IMFAttributes> = None;
+    MFCreateAttributes(&mut a, 2)?;
+    let a = a.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+    a.SetUINT32(&CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_Quality.0 as u32)?;
+    a.SetUINT32(&CODECAPI_AVEncCommonQuality, u32::from(quality.clamp(1, 100)))?;
+    Ok(a)
+}
+
 unsafe fn make_writer(path: &str, w: u32, h: u32, opts: &RecOpts, manager: Option<&IMFDXGIDeviceManager>, nv12: bool,
     replay: bool) -> Res<(IMFSinkWriter, u32, Option<u32>)>
 {
@@ -1063,7 +1074,11 @@ unsafe fn make_writer(path: &str, w: u32, h: u32, opts: &RecOpts, manager: Optio
     // An encoder that rejects the replay properties still records with its defaults.
     let tuned = replay && opts.format != RecordFormat::Wmv9
         && replay_encoding(opts.fps).and_then(|params| wr.SetInputMediaType(idx, &inp, &params)).is_ok();
-    if !tuned { wr.SetInputMediaType(idx, &inp, None)?; }
+    // Constant quality for H.264 and HEVC files; an encoder that rejects it keeps the bit rate.
+    let by_quality = !tuned && !replay && matches!(opts.format, RecordFormat::H264 | RecordFormat::Hevc)
+        && opts.quality.is_some_and(|quality| quality_encoding(quality)
+            .and_then(|params| wr.SetInputMediaType(idx, &inp, &params)).is_ok());
+    if !tuned && !by_quality { wr.SetInputMediaType(idx, &inp, None)?; }
     let audio = if opts.audio {
         let make_audio_type = |subtype, bytes_per_second, alignment| -> Res<IMFMediaType> {
             let ty = MFCreateMediaType()?;
@@ -1943,6 +1958,60 @@ mod tests {
         let (audio_start, audio_end) = read("audio");
         println!("hw={hw} gap={gap_ms} ms: video {video_start:.3}..{video_end:.3} s, audio {audio_start:.3}..{audio_end:.3} s");
         [video_start, audio_start, video_end, audio_end]
+    }
+
+    /// Records 50 frames of detailed moving noise and returns the size of the file in bytes.
+    fn recorded_size(opts: RecOpts, extension: &str) -> u64 {
+        let dir = std::env::current_dir().unwrap().join("target").join("media-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("quality-{}-{:?}-{:?}.{extension}", std::process::id(), opts.quality, opts.format));
+        let (rec, worker) = Recorder::spawn_writer(path.to_string_lossy().into_owned(), opts);
+        let error = Arc::clone(&rec.error);
+        let origin = Instant::now();
+        let mut state = 0x2545_f491u32;
+        for f in 0..50u64 {
+            let (w, h) = (640usize, 360usize);
+            let mut pixels = vec![255u8; w * h * 4];
+            for (n, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+                state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+                // Fine grain over a moving gradient, so that quality has something to spend bits on.
+                let base = ((n % w) as u64 * 255 / w as u64 + f * 3) as u8;
+                pixel[0] = base.wrapping_add((state & 0x3f) as u8);
+                pixel[1] = base.wrapping_add(((state >> 6) & 0x3f) as u8);
+                pixel[2] = base.wrapping_add(((state >> 12) & 0x3f) as u8);
+            }
+            let mut frame = RecFrame { timeline_origin: None, surface: None, nv12: false, audio: crate::audio::test_tone(1920),
+                pixels: Arc::new(pixels), w, h, bgra: false, captured_at: origin + Duration::from_millis(40 * f) };
+            loop {
+                match rec.tx.try_send(frame) {
+                    Ok(()) => break,
+                    Err(std::sync::mpsc::TrySendError::Full(pending)) => { frame = pending; std::thread::sleep(Duration::from_millis(5)); }
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => panic!("Recorder stopped: {}", error.lock().unwrap()),
+                }
+            }
+        }
+        drop(rec);
+        worker.join().unwrap();
+        assert_eq!(error.lock().unwrap().as_str(), "");
+        let size = std::fs::metadata(&path).map_or(0, |file| file.len());
+        let _ = std::fs::remove_file(&path);
+        size
+    }
+
+    /// A higher quality gives a bigger file, and a lower one a smaller file than the bit rate would,
+    /// through Media Foundation (MP4) and through FFmpeg (MKV).
+    #[test]
+    #[ignore = "requires FFmpeg for the Matroska case"]
+    fn recording_quality_changes_the_size_of_the_file() {
+        for (format, extension) in [(RecordFormat::H264, "mp4"), (RecordFormat::H264Mkv, "mkv")] {
+            let size = |quality: Option<u8>| recorded_size(RecOpts { hw: false, size: Some((640, 360)), fps: 25.0, quality, format, ..RecOpts::default() }, extension);
+            let (low, high, rate) = (size(Some(10)), size(Some(95)), size(None));
+            println!("{format:?}: quality 10 = {low} bytes, quality 95 = {high} bytes, bit rate = {rate} bytes");
+            assert!(high > low * 2, "{format:?}: quality 95 ({high}) should be much bigger than quality 10 ({low})");
+        }
+        // With the graphics card's encoder the result depends on the driver: report it.
+        let hardware = |quality: Option<u8>| recorded_size(RecOpts { hw: true, size: Some((640, 360)), fps: 25.0, quality, ..RecOpts::default() }, "mp4");
+        println!("hardware MP4: quality 10 = {} bytes, quality 95 = {} bytes", hardware(Some(10)), hardware(Some(95)));
     }
 
     /// The pictures and the sound of a recording start together and end together, with and without a

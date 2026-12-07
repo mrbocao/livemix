@@ -6,7 +6,7 @@ use crate::replay::Action;
 pub const EXAMPLES: &str = "ActiveInput 1 · Effect1 · MasterAudioOn · SoloOn 1 · AudioBusOn 1 A · SetBalance 1 0 · SetGain 1 3\n\
 InputPreviewShow 1 · InputPreviewHide · SetInputName 1 Camera One · SetText 1 Title.Text Updated headline\n\
 SetLayer 1 2 3 · LayerOnOff 1 2 · SetLayer2Width 1 640 · SetLayer2Crop 1 0,0,1,1 · SetLayerDynamicZoom 1 2 0.5\n\
-SetOutput2 Preview · SetOutputFullscreen2 MultiView1 · StartSRTOutput 2 · StopSRTOutput 2\n\
+SetOutput2 Preview · SetOutputFullscreen2 MultiView1 · StartSRTOutput 2 · StopSRTOutput 2 · StartNDIOutput 1 · StopNDIOutput 1 · StartOMTOutput 1 · StopOMTOutput 1\n\
 ReplayPlayEventToOutput 0 · ReplaySetSelectedEventText Great save · ReplayToggleSelectedEventCamera2 · ReplayDeleteLastEvent\n\
 TeleprompterPlayPause · TeleprompterFaster · TeleprompterSlower 10 · TeleprompterSpeed 40 · TeleprompterScroll -3 · TeleprompterHome · TeleprompterEnd\n\
 TeleprompterBigger · TeleprompterSmaller · TeleprompterFlipSides · TeleprompterFlipVertical · TeleprompterLoop · TeleprompterSpeed {value}
@@ -112,6 +112,7 @@ pub fn template_action(function: &str, input: Option<&str>, value: &str) -> Opti
     match op.as_str() {
         "setoutput2" | "setoutput3" | "setoutput4" | "setoutputexternal2"
         | "setoutputfullscreen" | "setoutputfullscreen2" | "startsrtoutput" | "stopsrtoutput"
+        | "startndioutput" | "stopndioutput" | "startomtoutput" | "stopomtoutput"
         | "replayplayevent" | "replayplayeventtooutput" | "replaysetselectedeventtext"
         | "replaysetlasteventtext" | "replayupdateselectedspeedfromvalue" =>
             Some(format!("{function} {}", param?)),
@@ -330,6 +331,16 @@ pub fn run(
             let channel = parse_index(arg(0)?, OUTPUT_COUNT)?;
             s.srt_active[channel] = op == "startsrtoutput";
         }
+        // The NDI and OMT outputs of a route can be started and stopped like the SRT ones, so a
+        // control surface or a script does not have to click the button in Settings.
+        "startndioutput" | "stopndioutput" => {
+            let channel = parse_index(arg(0)?, OUTPUT_COUNT)?;
+            s.cfg.ndi_outputs[channel] = op == "startndioutput";
+        }
+        "startomtoutput" | "stopomtoutput" => {
+            let channel = parse_index(arg(0)?, OUTPUT_COUNT)?;
+            s.cfg.omt_outputs[channel] = op == "startomtoutput";
+        }
         "replayswapchannels" => {
             s.replay_cameras.swap(0, 1);
             s.replay_speed.swap(0, 1);
@@ -447,6 +458,27 @@ fn set_title_text(input: &mut Input, field: &str, value: String, now: f64) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ndi_and_omt_outputs_start_and_stop_by_function() {
+        let mut s = Switcher::empty();
+        s.perform_action("StartNDIOutput 2", 0.0).unwrap();
+        s.perform_action("StartOMTOutput 3", 0.0).unwrap();
+        assert!(s.cfg.ndi_outputs[1] && s.cfg.omt_outputs[2] && !s.cfg.ndi_outputs[0]);
+        s.perform_action("StopNDIOutput 2", 0.0).unwrap();
+        s.perform_action("StopOMTOutput 3", 0.0).unwrap();
+        assert!(!s.cfg.ndi_outputs[1] && !s.cfg.omt_outputs[2]);
+        assert!(s.perform_action("StartNDIOutput 99", 0.0).is_err(), "an output that does not exist is refused");
+    }
+
+    #[test]
+    fn the_web_state_carries_load_figures_without_labels() {
+        let stats = crate::automation::Stats { render_ms: Some(7), cpu: Some(12), outputs: vec![("recording", 0), ("streaming", 3)] };
+        let json = stats.to_json();
+        assert_eq!(json["renderMs"], 7);
+        assert_eq!(json["outputs"][1], serde_json::json!({ "type": "streaming", "dropped": 3 }));
+        assert!(!json.to_string().contains("rtmp"), "no address or key may reach the state");
+    }
 
     #[test]
     fn countdown_shortcuts_drive_a_title_field() {

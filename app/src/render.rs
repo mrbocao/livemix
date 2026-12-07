@@ -504,7 +504,9 @@ pub fn draw_transition(p: &Painter, r: Rect, a: Option<&Input>, b: Option<&Input
             draw_in(p, r, scaled(r, ease), b, k.sqrt(), t, all);
         }
         Effect::CrossZoom => {
-            draw_in(p, r, scaled(r, 1.0 + ease), a, 1.0 - k, t, all);
+            // The old picture stays opaque under the new one that fades in, as in a Fade: fading
+            // both out of black made the middle of the transition dark and muddy.
+            draw_in(p, r, scaled(r, 1.0 + ease), a, 1.0, t, all);
             draw_in(p, r, scaled(r, 2.0 - ease), b, k, t, all);
         }
         Effect::Wipe => {

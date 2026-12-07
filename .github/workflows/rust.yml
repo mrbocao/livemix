@@ -69,13 +69,15 @@ jobs:
     - uses: actions/checkout@v6
     - name: Select Apple Silicon toolchain
       run: rustup default stable-aarch64-apple-darwin
+    - name: Install FFmpeg
+      # Before the tests: the Replay recording tests start FFmpeg, as on Windows.
+      run: command -v ffmpeg >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
     - name: Build and test
       run: |
         cargo build --locked --release
         cargo test --locked --release
     - name: Test FFmpeg audio and video
       run: |
-        command -v ffmpeg >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
         cargo test --locked --release ffmpeg_video_roundtrip -- --ignored
         cargo test --locked --release ffmpeg_pipe_decodes -- --ignored
         ./target/release/livemix --selftest target/selftest

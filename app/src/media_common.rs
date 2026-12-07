@@ -311,10 +311,14 @@ impl Recorder {
         let nv12_worker = nv12.clone();
         let replay_index: Option<ReplayIndex> = indexed.then(Default::default);
         let index = replay_index.clone();
-        let worker = std::thread::spawn(move || crate::media::record_thread(p2, rx, e2, encoder_status, opts, index,
-            #[cfg(windows)]
-            gpu_worker, #[cfg(windows)] nv12_worker,
-        ));
+        let worker = std::thread::spawn(move || {
+            let (target, failed) = (p2.clone(), e2.clone());
+            crate::media::record_thread(p2, rx, e2, encoder_status, opts, index,
+                #[cfg(windows)]
+                gpu_worker, #[cfg(windows)] nv12_worker,
+            );
+            remove_empty_recording(&target, &failed);
+        });
         let interval = Duration::from_secs_f64(1.0 / f64::from(if opts.fps.is_finite() { opts.fps.max(1.0) } else { 30.0 }));
         (Recorder { tx, path, error, encoder, dropped: AtomicU64::new(0), lost_audio: Mutex::default(), replay_index,
             direct_pace: Mutex::new((None, interval)),
@@ -603,6 +607,75 @@ pub(crate) fn wait_for_piece(pieces: &Pieces, piece: u64, since: Instant, start_
     }
 }
 
+/// FFmpeg arguments for a constant-quality recording with `encoder`, from a 1 to 100 slider, or
+/// nothing when the encoder has no such mode (the recording then keeps its bit rate). Each
+/// encoder gets its own scale: x264's CRF runs from 40 (slider 1) to 12 (100), x265's from 46 to
+/// 12, and the cards' constant-quality levels from 51 to 14. The slider default of 70 gives CRF 20
+/// for x264, CRF 22 for x265 and level 25 on the cards, the usual "good" values.
+pub(crate) fn ffmpeg_quality_args(encoder: &str, quality: u8) -> Vec<String> {
+    let q = f32::from(quality.clamp(1, 100));
+    let level = |worst: f32, best: f32| (worst + (best - worst) * (q - 1.0) / 99.0).round() as i32;
+    let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    match encoder {
+        "libx264" => args(&["-crf", &level(40.0, 12.0).to_string()]),
+        "libx265" => args(&["-crf", &level(46.0, 12.0).to_string()]),
+        "h264_nvenc" | "hevc_nvenc" => args(&["-rc", "vbr", "-cq", &level(51.0, 14.0).to_string(), "-b:v", "0"]),
+        "h264_amf" | "hevc_amf" => {
+            let level = level(51.0, 14.0).to_string();
+            args(&["-rc", "cqp", "-qp_i", &level, "-qp_p", &level])
+        }
+        "h264_qsv" | "hevc_qsv" => args(&["-global_quality", &level(51.0, 14.0).to_string()]),
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn quality_slider_maps_to_each_encoders_scale() {
+    let crf = |encoder: &str, quality: u8| ffmpeg_quality_args(encoder, quality)[1].parse::<i32>().unwrap();
+    assert_eq!((crf("libx264", 1), crf("libx264", 100)), (40, 12));
+    assert_eq!(crf("libx264", 70), 20);
+    assert_eq!(crf("libx265", 70), 22);
+    assert!(crf("libx264", 30) > crf("libx264", 80), "a higher slider is a lower CRF");
+    let nvenc = ffmpeg_quality_args("h264_nvenc", 70);
+    assert_eq!(&nvenc[..3], ["-rc", "vbr", "-cq"]);
+    assert_eq!(nvenc[3], "25");
+    assert!(nvenc.ends_with(&["-b:v".to_owned(), "0".to_owned()]));
+    assert_eq!(ffmpeg_quality_args("h264_amf", 70)[1], "cqp");
+    assert_eq!(ffmpeg_quality_args("h264_qsv", 70), ["-global_quality", "25"]);
+    assert!(ffmpeg_quality_args("mpeg2video", 70).is_empty(), "an encoder without the mode keeps its bit rate");
+    assert_eq!(ffmpeg_quality_args("libx264", 0), ffmpeg_quality_args("libx264", 1), "the slider is clamped");
+}
+
+/// A recording that failed before writing anything must not leave an empty file that looks like a
+/// recording. A file with any content is kept: part of a show is better than none.
+fn remove_empty_recording(path: &str, error: &Mutex<String>) {
+    if error.lock().map_or(true, |message| message.is_empty()) { return; }
+    if std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.len() == 0) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_an_empty_file_of_a_failed_recording_is_removed() {
+    let folder = std::env::temp_dir().join(format!("livemix-empty-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = |name: &str, content: &[u8]| {
+        let path = folder.join(name);
+        std::fs::write(&path, content).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let (empty_failed, empty_fine, full_failed) = (file("a.mp4", b""), file("b.mp4", b""), file("c.mp4", b"data"));
+    let failed = Mutex::new("encoder refused".to_owned());
+    remove_empty_recording(&empty_failed, &failed);
+    remove_empty_recording(&empty_fine, &Mutex::new(String::new()));
+    remove_empty_recording(&full_failed, &failed);
+    assert!(!std::path::Path::new(&empty_failed).exists());
+    assert!(std::path::Path::new(&empty_fine).exists() && std::path::Path::new(&full_failed).exists());
+    let _ = std::fs::remove_dir_all(folder);
+}
+
 /// File name of piece `piece` of a camera's continuous recording.
 pub(crate) fn piece_name(prefix: &str, piece: u64) -> String {
     format!("{prefix}{piece:05}.fmp4.mp4")
@@ -812,11 +885,13 @@ pub struct RecOpts {
     pub hw: bool,
     pub format: RecordFormat,
     pub audio: bool,
+    /// Constant quality, 1 to 100, instead of a bit rate (0 or `None` uses the bit rate).
+    pub quality: Option<u8>,
 }
 
 impl Default for RecOpts {
     fn default() -> Self {
-        RecOpts { mbps: DEFAULT_MBPS, size: None, fps: RECORDING_FPS as f32, hw: true, format: RecordFormat::H264, audio: true }
+        RecOpts { mbps: DEFAULT_MBPS, size: None, fps: RECORDING_FPS as f32, hw: true, format: RecordFormat::H264, audio: true, quality: None }
     }
 }
 

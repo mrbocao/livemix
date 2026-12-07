@@ -42,13 +42,18 @@ pub struct State {
     until: Option<Instant>,
     waiting_for_transition: bool,
     previous_output: Option<Option<u32>>,
+    /// A script written in Rhai (its first line is `// rhai`) that is running.
+    rhai: Option<crate::rhai_script::Run>,
 }
 
 impl State {
     pub fn start(&mut self, script: &str) -> Result<(), String> {
+        self.stop();
+        if crate::rhai_script::is_rhai(script) {
+            self.rhai = Some(crate::rhai_script::Run::start(script)?);
+            return Ok(());
+        }
         self.steps = parse(script)?;
-        self.until = None;
-        self.waiting_for_transition = false;
         Ok(())
     }
 
@@ -56,10 +61,33 @@ impl State {
         self.steps.clear();
         self.until = None;
         self.waiting_for_transition = false;
+        self.rhai = None;
     }
 
     pub fn active(&self) -> bool {
         self.until.is_some() || self.waiting_for_transition || !self.steps.is_empty()
+            || self.rhai.as_ref().is_some_and(|run| !run.finished() || run.pending())
+    }
+
+    /// Carries out what a Rhai script asked for, and gives it a fresh copy of the desk to read.
+    fn run_rhai(&mut self, switcher: &mut Switcher) {
+        let Some(run) = &self.rhai else { return };
+        run.set_snapshot(crate::rhai_script::Snapshot {
+            program: switcher.output.map_or(0, |id| switcher.number_of(id) as i64),
+            preview: switcher.preview.map_or(0, |id| switcher.number_of(id) as i64),
+            recording: switcher.rec.is_some(),
+            streaming: switcher.stream_active.contains(&true),
+            inputs: switcher.inputs.iter().map(|input| input.title.clone()).collect(),
+        });
+        // A few commands a tick keep a script that runs ahead from flooding one frame.
+        for _ in 0..16 {
+            let Some(command) = run.next_command() else { break };
+            if let Err(error) = switcher.perform_action(&command, 0.0) {
+                run.report(format!("{command}: {error}"));
+            }
+        }
+        for message in run.take_messages() { switcher.notice(&format!("Script: {message}")); }
+        if run.finished() && !run.pending() { self.rhai = None; }
     }
 
     pub fn tick(switcher: &mut Switcher, now: Instant) {
@@ -72,6 +100,7 @@ impl State {
                 if let Err(error) = state.start(&script) { switcher.notice(&error); }
             }
         }
+        state.run_rhai(switcher);
         if state.waiting_for_transition && switcher.trans.is_none() {
             state.waiting_for_transition = false;
         }
@@ -266,6 +295,25 @@ pub struct StrokeMessage {
     pub undo: bool,
 }
 
+/// Load figures a script or control surface can read to tell when the machine is overloaded.
+/// Labels and paths are left out on purpose: an output's name can hold a stream address or key.
+#[derive(Default)]
+pub struct Stats {
+    /// Time the last frame took to render, in milliseconds.
+    pub render_ms: Option<u64>,
+    /// Percent of the processor LiveMix uses.
+    pub cpu: Option<u32>,
+    /// One entry per running encoder: its kind and the pictures it had to drop.
+    pub outputs: Vec<(&'static str, u64)>,
+}
+
+impl Stats {
+    pub fn to_json(&self) -> serde_json::Value {
+        let outputs: Vec<_> = self.outputs.iter().map(|(kind, dropped)| serde_json::json!({ "type": kind, "dropped": dropped })).collect();
+        serde_json::json!({ "renderMs": self.render_ms, "cpu": self.cpu, "outputs": outputs })
+    }
+}
+
 pub struct Remote {
     requests: mpsc::Receiver<String>,
     strokes: mpsc::Receiver<StrokeMessage>,
@@ -301,7 +349,7 @@ impl Remote {
         Ok(Self { requests, strokes, stop, snapshot, last_publish: Cell::new(None) })
     }
 
-    pub fn publish(&self, switcher: &Switcher, now: Instant) {
+    pub fn publish(&self, switcher: &Switcher, now: Instant, stats: &Stats) {
         if self.last_publish.get().is_some_and(|last| now.duration_since(last) < Duration::from_millis(250)) {
             return;
         }
@@ -315,7 +363,8 @@ impl Remote {
         let snapshot = serde_json::json!({
             "inputs": inputs, "program": switcher.output, "preview": switcher.preview,
             "overlays": overlays, "recording": switcher.rec.is_some(),
-            "streaming": switcher.stream_active.contains(&true)
+            "streaming": switcher.stream_active.contains(&true),
+            "stats": stats.to_json(),
         }).to_string();
         *self.snapshot.lock().unwrap() = snapshot;
     }

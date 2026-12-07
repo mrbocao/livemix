@@ -32,7 +32,8 @@ impl App {
             }
         }
         let ([w, h], fps) = self.record_format;
-        let options = |mbps, format, hw, audio| media::RecOpts { mbps, size: Some((w, h)), fps: fps as f32, hw, format, audio };
+        let options = |mbps, format, hw, audio, quality: u8| media::RecOpts { mbps, size: Some((w, h)), fps: fps as f32, hw, format, audio,
+            quality: (quality > 0).then_some(quality) };
 
         if self.s.rec.is_none() {
             if let Some(primary) = self.recordings[0].take() {
@@ -48,10 +49,10 @@ impl App {
             if self.recordings[0].is_none() {
                 let name = safe_name(&c.rec_name);
                 self.recordings[0] = Some(ComposedRecording::new(&c.rec_folder, &name, c.rec_source, now,
-                    options(c.rec_mbps, c.rec_codec, c.hw_encoder, c.record_audio[0])));
+                    options(c.rec_mbps, c.rec_codec, c.hw_encoder, c.record_audio[0], c.rec_quality)));
                 if c.rec_second {
                     self.recordings[1] = Some(ComposedRecording::new(&c.rec_folder, &format!("{name} - 2"), c.rec_second_source, now,
-                        options(c.rec_second_mbps, c.rec_second_codec, c.hw_encoder, c.record_audio[1])));
+                        options(c.rec_second_mbps, c.rec_second_codec, c.hw_encoder, c.record_audio[1], c.rec_second_quality)));
                 }
                 let path = &self.recordings[0].as_ref().unwrap().recorder.path;
                 self.s.notice(&format!("Recording to {path}"));
@@ -59,10 +60,10 @@ impl App {
             if let Some(error) = self.recordings[0].as_ref().and_then(|r| self.recording_error(r)) {
                 self.s.rec = None;
                 self.recordings = Default::default();
-                self.s.notice(&error);
+                self.s.alert(&error);
             } else if let Some(error) = self.recordings[1].as_ref().and_then(|r| self.recording_error(r)) {
                 self.recordings[1] = None;
-                self.s.notice(&format!("Recording 2: {error}"));
+                self.s.alert(&format!("Recording 2: {error}"));
             }
         }
 
@@ -87,7 +88,7 @@ impl App {
             if self.multi_outputs[channel].is_none() {
                 let c = &self.s.cfg;
                 self.multi_outputs[channel] = Some(ComposedRecording::new(&c.mc_folder, &format!("MultiCorder Output {}", channel + 1), channel, now,
-                    options(c.mc_mbps, c.mc_codec, c.hw_encoder, c.record_audio[2])));
+                    options(c.mc_mbps, c.mc_codec, c.hw_encoder, c.record_audio[2], 0)));
             }
             if let Some(recording) = &mut self.multi_outputs[channel] {
                 let bus = self.s.cfg.mc_audio_bus;
@@ -96,13 +97,13 @@ impl App {
             if let Some(error) = self.multi_outputs[channel].as_ref().and_then(|r| self.recording_error(r)) {
                 self.multi_outputs[channel] = None;
                 self.multi_output_failed[channel] = true;
-                self.s.notice(&format!("MultiCorder Output {}: {error}", channel + 1));
+                self.s.alert(&format!("MultiCorder Output {}: {error}", channel + 1));
             }
         }
         for (id, recorder) in &self.multi {
             let error = std::mem::take(&mut *recorder.error.lock().unwrap());
             if !error.is_empty() {
-                self.s.notice(&format!("MultiCorder Input {}: {error}", self.s.number_of(*id)));
+                self.s.alert(&format!("MultiCorder Input {}: {error}", self.s.number_of(*id)));
             }
         }
     }

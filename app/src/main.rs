@@ -44,6 +44,7 @@ mod master_audio;
 mod clap;
 mod video_call;
 mod reconnect;
+mod rhai_script;
 mod ndi;
 mod omt;
 mod omt_record;
@@ -856,7 +857,16 @@ impl eframe::App for App {
             apply_telestroke(&mut self.s, stroke);
         }
         automation::State::tick(&mut self.s, now);
-        if let Some(remote) = &self.s.remote { remote.publish(&self.s, now); }
+        if self.s.remote.is_some() {
+            let mut outputs: Vec<(&'static str, u64)> = Vec::new();
+            outputs.extend(self.recordings.iter().flatten().map(|r| ("recording", r.recorder.dropped_frames())));
+            outputs.extend(self.multi_outputs.iter().flatten().map(|r| ("multiCorder", r.recorder.dropped_frames())));
+            outputs.extend(self.multi.values().map(|r| ("multiCorder", r.dropped_frames())));
+            outputs.extend(self.stream_outputs.iter().flatten().map(|(_, _, output)| ("streaming", output.dropped())));
+            outputs.extend(self.srt_outputs.iter().flatten().map(|(_, output)| ("srt", output.dropped())));
+            let stats = automation::Stats { render_ms: self.performance.status.render_ms, cpu: self.performance.status.process_cpu, outputs };
+            if let Some(remote) = &self.s.remote { remote.publish(&self.s, now, &stats); }
+        }
         self.probe.mark("tick");
         self.handle_requests(ctx);
         self.probe.mark("requests");

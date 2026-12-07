@@ -77,10 +77,10 @@ pub(crate) fn setup_windows(ctx: &egui::Context, s: &mut Switcher) {
                 changed |= ui.add(egui::TextEdit::singleline(&mut s.cfg.rec_name).desired_width(200.0)).changed();
                 ui.end_row();
                 ui.label("");
-                let (source, codec, mbps) = if secondary {
-                    (&mut s.cfg.rec_second_source, &mut s.cfg.rec_second_codec, &mut s.cfg.rec_second_mbps)
+                let (source, codec, mbps, quality) = if secondary {
+                    (&mut s.cfg.rec_second_source, &mut s.cfg.rec_second_codec, &mut s.cfg.rec_second_mbps, &mut s.cfg.rec_second_quality)
                 } else {
-                    (&mut s.cfg.rec_source, &mut s.cfg.rec_codec, &mut s.cfg.rec_mbps)
+                    (&mut s.cfg.rec_source, &mut s.cfg.rec_codec, &mut s.cfg.rec_mbps, &mut s.cfg.rec_quality)
                 };
                 let filename = if secondary { format!("{name} - 2") } else { name.clone() };
                 ui.label(RichText::new(format!("{}.{}", media::recording_name(&filename), codec.extension())).size(11.0).color(TEXT_DIM));
@@ -98,9 +98,28 @@ pub(crate) fn setup_windows(ctx: &egui::Context, s: &mut Switcher) {
                 ui.label(tr(ui, "Video codec"));
                 changed |= recording_profile(ui, "rec-profile", codec);
                 ui.end_row();
-                ui.label(tr(ui, "Video bitrate"));
-                changed |= ui.add_enabled(codec.ffmpeg_profile().bitrate,
-                    egui::DragValue::new(mbps).range(1..=100).suffix(" Mbps")).changed();
+                let rate_control = codec.ffmpeg_profile().bitrate;
+                // Constant quality exists for H.264 and HEVC files; other formats keep the bit rate.
+                let quality_ok = matches!(*codec, media::RecordFormat::H264 | media::RecordFormat::Hevc
+                    | media::RecordFormat::H264Mkv | media::RecordFormat::HevcMkv);
+                ui.label(tr(ui, "Video rate"));
+                ui.horizontal(|ui| {
+                    let mut by_quality = *quality > 0 && quality_ok;
+                    egui::ComboBox::from_id_salt(("rec-rate", secondary)).width(80.0)
+                        .selected_text(tr(ui, if by_quality { "Quality" } else { "Bitrate" })).show_ui(ui, |ui| {
+                            changed |= ui.selectable_value(&mut by_quality, false, tr(ui, "Bitrate")).changed();
+                            changed |= ui.add_enabled(quality_ok, egui::SelectableLabel::new(by_quality, tr(ui, "Quality")))
+                                .on_hover_text(tr(ui, "Constant quality: fewer bits on still scenes, more on busy ones")).clicked()
+                                .then(|| by_quality = true).is_some();
+                        });
+                    if by_quality && *quality == 0 { *quality = 70; changed = true; }
+                    if !by_quality && *quality != 0 { *quality = 0; changed = true; }
+                    if by_quality {
+                        changed |= ui.add(egui::Slider::new(quality, 1..=100)).changed();
+                    } else {
+                        changed |= ui.add_enabled(rate_control, egui::DragValue::new(mbps).range(1..=100).suffix(" Mbps")).changed();
+                    }
+                });
                 ui.end_row();
                 ui.label(tr(ui, "Audio track"));
                 changed |= setting_toggle(ui, &mut s.cfg.record_audio[usize::from(secondary)],
