@@ -606,4 +606,42 @@ pub fn meter(p: &Painter, r: Rect, level: f32) {
         };
         p.rect_filled(seg, 0.0, if (k as i32) < lit { col } else { col.gamma_multiply(0.12) });
     }
+    // Peak hold: the highest level of the last moments stays marked for 1.5 s, then falls, so a
+    // short peak is not missed between two glances.
+    let now = p.ctx().input(|input| input.time);
+    let id = egui::Id::new(("meter-peak", r.min.x.round() as i32, r.min.y.round() as i32, r.width().round() as i32));
+    let stored = p.ctx().data(|data| data.get_temp::<(f32, f64)>(id)).unwrap_or((0.0, now));
+    let (peak, shown) = peak_hold(stored, level.clamp(0.0, 1.0), now);
+    p.ctx().data_mut(|data| data.insert_temp(id, peak));
+    if shown > 0.03 {
+        let y = r.bottom() - shown * r.height();
+        let col = if shown > 0.85 { Color32::from_rgb(0xff, 0x50, 0x50) } else if shown > 0.65 { Color32::from_rgb(0xff, 0xe0, 0x50) } else { Color32::from_rgb(0x70, 0xf0, 0x80) };
+        p.rect_filled(Rect::from_min_max(pos2(r.left() + 1.0, y - 1.0), pos2(r.right() - 1.0, y + 1.0)), 0.0, col);
+    }
+}
+
+/// Seconds a peak stays marked, and how fast (meter height per second) the mark falls after.
+const PEAK_HOLD: f64 = 1.5;
+const PEAK_FALL: f32 = 0.6;
+
+/// The peak-hold state `(peak, when)` after a new `level` at `now`, and where the mark is shown.
+pub(crate) fn peak_hold((peak, at): (f32, f64), level: f32, now: f64) -> ((f32, f64), f32) {
+    let fall = ((now - at - PEAK_HOLD).max(0.0) as f32) * PEAK_FALL;
+    let shown = (peak - fall).max(level);
+    if level >= peak - fall { ((level, now), level) } else { ((peak, at), shown) }
+}
+
+#[cfg(test)]
+#[test]
+fn a_peak_stays_marked_then_falls() {
+    let (state, shown) = peak_hold((0.0, 0.0), 0.9, 10.0);
+    assert_eq!(shown, 0.9);
+    let (state, shown) = peak_hold(state, 0.2, 11.0);
+    assert_eq!(shown, 0.9, "held for 1.5 s");
+    let (state, shown) = peak_hold(state, 0.2, 12.0);
+    assert!((shown - 0.6).abs() < 1e-3, "then falls: {shown}");
+    let (_, shown) = peak_hold(state, 0.2, 20.0);
+    assert_eq!(shown, 0.2, "never below the level");
+    let (_, shown) = peak_hold(((0.5, 0.0), 0.0).0, 0.7, 0.1);
+    assert_eq!(shown, 0.7, "a higher level is the new peak");
 }

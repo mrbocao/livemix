@@ -727,12 +727,21 @@ impl ReplayCapture {
         Some(segment)
     }
 
-    fn job(&self, event: u64, angle: usize, speed: u8, export: bool, start: Option<u64>) -> Result<ReplayJob, String> {
+    fn job(&self, event: u64, angle: usize, speed: u8, export: bool, start: Option<u64>, offset_ms: i32) -> Result<ReplayJob, String> {
         let mut event = self.session.find(event)
             .filter(|event| event.angles.get(angle) == Some(&true)).ok_or("Select an angle available in this event")?;
         if let Some(start) = start {
             if !(event.start..event.end).contains(&start) { return Err("Cue is outside the event".into()); }
             event.start = start;
+        }
+        if offset_ms != 0 {
+            // Read the pictures this angle recorded `offset_ms` earlier, within what it recorded.
+            let recorded = self.session.segments.iter().filter(|segment| segment.files[angle].is_some());
+            let first = recorded.clone().map(|segment| segment.start).min().unwrap_or(0);
+            let last = recorded.map(|segment| segment.end).max().unwrap_or(u64::MAX);
+            let length = event.end - event.start;
+            event.start = replay::shifted(event.start, offset_ms).clamp(first, last.saturating_sub(1).max(first));
+            event.end = (event.start + length).min(last).max(event.start + 1);
         }
         let folder = self.folder.clone().ok_or("Open a replay session first")?;
         let mut segments = self.session.segments.iter()

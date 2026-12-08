@@ -117,6 +117,17 @@ pub(crate) fn replay_windows(ctx: &egui::Context, s: &mut Switcher, t: f64) {
                             });
                         }
                     });
+                    egui::CollapsingHeader::new(tr(ui, "Camera Sync")).show(ui, |ui| {
+                        ui.label(tr(ui, "Delay a camera whose picture arrives ahead of the others. Applies to playback and export."));
+                        egui::Grid::new("replay-angle-offsets").num_columns(4).show(ui, |ui| {
+                            let limit = crate::replay::MAX_ANGLE_OFFSET_MS;
+                            for (angle, offset) in setup.angle_offsets_ms.iter_mut().enumerate() {
+                                ui.label(format!("Camera {}", angle + 1));
+                                ui.add(egui::DragValue::new(offset).range(-limit..=limit).speed(1.0).suffix(" ms"));
+                                if angle % 2 == 1 { ui.end_row(); }
+                            }
+                        });
+                    });
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
                         ui.label(tr(ui, "Playback Audio Source"));

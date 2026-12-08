@@ -26,6 +26,8 @@ pub struct Shared {
     pub uvc_match: Mutex<Option<(f32, f32)>>,
     pub browser_input: Mutex<std::collections::VecDeque<crate::web_input::Command>>,
     pub decoder: Mutex<String>,
+    /// The folder of a presentation's slide pictures, while it is shown.
+    pub slide_folder: Mutex<Option<String>>,
     pub audio: Mutex<crate::audio::Buffer>,
     /// Smoothed mapping between the system clock and the file's media position.
     pub audio_position: Mutex<Option<crate::audio::AudioClock>>,

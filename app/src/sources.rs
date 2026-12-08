@@ -811,6 +811,40 @@ pub(crate) fn camera_mode_fields(ui: &mut egui::Ui, id: u32, modes: &[media::Cam
     false
 }
 
+/// The picture of the slide after the one on air, so the operator sees what comes next before
+/// pressing ›. Slides are the pictures the presentation was converted to.
+pub(crate) fn next_slide_preview(ui: &mut egui::Ui, input: &Input) {
+    let Some(folder) = input.slide_folder.clone() else {
+        ui.label(RichText::new("Shown once the presentation is converted").size(11.0).color(TEXT_DIM));
+        return;
+    };
+    let current = input.seek_ms.map_or(input.pos.max(0.0) as u64, |ms| ms / 1000) as usize;
+    let slides = ui.data_mut(|data| data.get_temp_mut_or_insert_with(egui::Id::new(("slide-files", folder.clone())), || {
+        crate::slides::slide_files(std::path::Path::new(&folder))
+    }).clone());
+    let Some(path) = slides.get(current + 1).cloned() else {
+        ui.label(RichText::new("This is the last slide").size(11.0).color(TEXT_DIM));
+        return;
+    };
+    let id = egui::Id::new(("slide-picture", path.clone()));
+    let texture = ui.data(|data| data.get_temp::<egui::TextureHandle>(id)).or_else(|| {
+        let picture = image::open(&path).ok()?.thumbnail(480, 270).to_rgba8();
+        let size = [picture.width() as usize, picture.height() as usize];
+        let texture = ui.ctx().load_texture(path.to_string_lossy(), egui::ColorImage::from_rgba_unmultiplied(size, &picture),
+            egui::TextureOptions::LINEAR);
+        ui.data_mut(|data| data.insert_temp(id, texture.clone()));
+        Some(texture)
+    });
+    match texture {
+        Some(texture) => {
+            let size = texture.size_vec2();
+            let scale = (240.0 / size.x).min(135.0 / size.y);
+            ui.image((texture.id(), size * scale)).on_hover_text(format!("Slide {}", current + 2));
+        }
+        None => { ui.label(RichText::new("The next slide could not be read").size(11.0).color(TEXT_DIM)); }
+    }
+}
+
 pub(crate) fn slide_buttons(ui: &mut egui::Ui, input: &mut Input) {
     let current = input.seek_ms.map_or(input.pos.max(0.0) as u64, |ms| ms / 1000);
     let count = input.duration.max(0.0) as u64;
@@ -918,6 +952,9 @@ pub(crate) fn input_general(ui: &mut egui::Ui, inp: &mut Input, others: &[(usize
         if matches!(inp.kind, Kind::Presentation { .. }) {
             ui.label("Slides");
             slide_buttons(ui, inp);
+            ui.end_row();
+            ui.label("Next slide");
+            next_slide_preview(ui, inp);
             ui.end_row();
         }
         if let Kind::Mix { tally } = &mut inp.kind {

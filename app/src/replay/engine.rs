@@ -55,7 +55,8 @@ impl App {
                         cursor.file.is_some() && segment.files[angle] == cursor.file
                     }) {
                         let position = self.s.input(inputs[channel]).map_or(0.0, |input| input.pos);
-                        return segment.show_time(angle, (f64::from(position) * 1000.0) as u64) as f64;
+                        let media = segment.show_time(angle, (f64::from(position) * 1000.0) as u64);
+                        return replay::shifted(media, -self.s.replay_setup.angle_offsets_ms[angle]) as f64;
                     }
                 }
                 cursor.position
@@ -116,9 +117,14 @@ impl App {
         let Some(folder) = self.replay.folder.as_deref() else { return };
         let frame = self.replay.frame_ms(self.s.cfg.frame_rate());
         let mut first_frames = Vec::new();
+        let offsets = self.s.replay_setup.angle_offsets_ms.map(|offset|
+            offset.clamp(-replay::MAX_ANGLE_OFFSET_MS, replay::MAX_ANGLE_OFFSET_MS));
         for (channel, transport) in self.replay.indexed.iter_mut().enumerate() {
             let Some(cursor) = transport else { continue };
             if cursor.paused { continue; }
+            // The cursor is in Program time; this angle's pictures sit `offset` earlier.
+            let offset = offsets.get(cursor.angle).copied().unwrap_or(0);
+            let shift = f64::from(offset);
             let Some(input) = self.s.inputs.iter_mut().find(|input| matches!(input.kind,
                 Kind::Replay { channel: current, .. } if current == channel)) else { continue };
             let source = self.media.get(&input.id).and_then(|feed| feed.shared.as_ref());
@@ -152,15 +158,16 @@ impl App {
                     segment.files[cursor.angle].as_ref() == cursor.file.as_ref()
                 }) {
                     if let Some(source) = source {
-                        cursor.position = segment.show_time(cursor.angle, source.pos_ms.load(Relaxed)) as f64;
+                        let media = segment.show_time(cursor.angle, source.pos_ms.load(Relaxed));
+                        cursor.position = replay::shifted(media, -offset) as f64;
                         if cursor.range.is_some_and(|(_, end)| cursor.position >= end as f64) {
                             cursor.direction = ReplayMotion::Still;
                             input.playing = false;
                             continue;
                         }
-                        if !source.ended.load(Relaxed) && cursor.position < segment.end as f64 { continue; }
+                        if !source.ended.load(Relaxed) && media < segment.end { continue; }
                     }
-                    cursor.position = segment.end as f64;
+                    cursor.position = segment.end as f64 + shift;
                 }
             } else if cursor.direction == ReplayMotion::Reverse && cursor.file.is_some() {
                 if now < cursor.due || self.s.replay_speed[channel] == 0 { continue; }
@@ -178,20 +185,21 @@ impl App {
             }
             let segments = &self.replay.session.segments;
             let has_angle = |segment: &&replay::Segment| segment.direct_path(folder, cursor.angle).is_some();
+            let media = (cursor.position - shift).max(0.0);
             let segment = segments.iter().filter(has_angle).find(|segment| {
-                (segment.start as f64..segment.end as f64).contains(&cursor.position)
+                (segment.start as f64..segment.end as f64).contains(&media)
             }).or_else(|| {
                 if cursor.direction == ReplayMotion::Forward {
-                    segments.iter().filter(has_angle).find(|segment| segment.start as f64 >= cursor.position)
+                    segments.iter().filter(has_angle).find(|segment| segment.start as f64 >= media)
                 } else {
-                    segments.iter().filter(has_angle).rev().find(|segment| segment.end as f64 <= cursor.position + frame)
+                    segments.iter().filter(has_angle).rev().find(|segment| segment.end as f64 <= media + frame)
                 }
             });
             let Some(segment) = segment else {
                 if cursor.direction != ReplayMotion::Forward { cursor.direction = ReplayMotion::Still; }
                 continue;
             };
-            if cursor.direction == ReplayMotion::Forward && cursor.range.is_some_and(|(_, end)| segment.start >= end) {
+            if cursor.direction == ReplayMotion::Forward && cursor.range.is_some_and(|(_, end)| segment.start as f64 + shift >= end as f64) {
                 cursor.direction = ReplayMotion::Still;
                 input.playing = false;
                 continue;
@@ -199,8 +207,9 @@ impl App {
             let file = segment.files[cursor.angle].as_ref().unwrap();
             let Some(path) = segment.direct_path(folder, cursor.angle) else { continue };
             if cursor.direction == ReplayMotion::Forward && cursor.file.as_ref() == Some(file) { continue; }
-            cursor.position = cursor.position.clamp(segment.start as f64, (segment.end as f64 - frame).max(segment.start as f64));
-            let offset = segment.seek_time(cursor.angle, cursor.position as u64);
+            let media = media.clamp(segment.start as f64, (segment.end as f64 - frame).max(segment.start as f64));
+            cursor.position = media + shift;
+            let offset = segment.seek_time(cursor.angle, media as u64);
             let path = path.to_string_lossy().into_owned();
             let same_file = matches!(&input.kind, Kind::Replay { path: current, .. } if *current == path);
             let baseline = if same_file { source.map_or(0, |source| source.seq.load(Relaxed)) } else { 0 };
@@ -584,7 +593,8 @@ impl App {
                         .and_then(|(event, start)| {
                             if speed == 0 { return Err("Set a replay speed above zero".into()); }
                             if speed == 100 && !replay.session.native { return Ok((event, None)); }
-                            replay.job(event, self.s.replay_cameras[channel], speed, false, Some(start))
+                            replay.job(event, self.s.replay_cameras[channel], speed, false, Some(start),
+                                self.s.replay_setup.angle_offsets_ms[self.s.replay_cameras[channel]])
                                 .map(|job| (event, Some(job)))
                         });
                     match result {
@@ -647,7 +657,7 @@ impl App {
                         }
                     }
                 }
-                replay::Action::Export { event, angle } if replay.export.is_none() => match replay.job(event, angle, 100, true, None) {
+                replay::Action::Export { event, angle } if replay.export.is_none() => match replay.job(event, angle, 100, true, None, self.s.replay_setup.angle_offsets_ms[angle]) {
                     Ok(job) => { replay.export = Some(job); self.s.replay_status = "Exporting replay…".into(); }
                     Err(error) => self.s.replay_status = error,
                 },
@@ -692,7 +702,8 @@ impl App {
                     .is_some_and(|track| replay.position(track.started) < range.1);
             } else if range.1 <= ready_until || active_segment {
                 replay.requested[channel] = None;
-                match replay.job(request.event, request.angle, request.speed, false, None) {
+                match replay.job(request.event, request.angle, request.speed, false, None,
+                    self.s.replay_setup.angle_offsets_ms[request.angle]) {
                     Ok(job) => {
                         replay.playback[channel] = Some(ReplayPlayback {
                             job, ready: None, program: request.program, speed: request.speed, mix: request.mix,

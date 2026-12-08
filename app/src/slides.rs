@@ -74,9 +74,29 @@ fn convert_and_play(shared: &Arc<Shared>, source: &Path) -> Result<(), String> {
     }
     drop(guard);
     if !shared.stop.load(Relaxed) {
+        *shared.slide_folder.lock().unwrap() = Some(folder.0.to_string_lossy().into_owned());
         crate::media_common::run_pictures(shared.clone(), folder.0.to_string_lossy().into_owned(), true, 1.0, 0.0);
+        *shared.slide_folder.lock().unwrap() = None;
     }
     Ok(())
+}
+
+/// The slide pictures of a converted presentation, in the order they are shown.
+pub fn slide_files(folder: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png"))).collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn slides_are_listed_in_the_order_they_are_shown() {
+    let folder = std::env::temp_dir().join(format!("livemix-slide-list-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    for name in ["00000002.png", "00000010.png", "00000001.png", "notes.txt"] { std::fs::write(folder.join(name), b"x").unwrap(); }
+    let names: Vec<_> = slide_files(&folder).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert_eq!(names, ["00000001.png", "00000002.png", "00000010.png"]);
+    let _ = std::fs::remove_dir_all(folder);
 }
 
 fn libreoffice() -> PathBuf {

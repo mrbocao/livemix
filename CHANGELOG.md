@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Replay Camera Sync**: Replay Setup → Camera Sync delays each camera from −2000 to +2000 ms against the others, for a camera whose picture arrives early. It applies to frame-by-frame playback, Play to Program and export, and is kept in the session (older sessions read 0). From LiveCraft issue #100.
+- **Peak hold** on every audio meter: the highest recent level stays marked for 1.5 seconds and then falls (LiveCraft #96).
+- **Next slide** in a PowerPoint input's settings shows the slide after the one on air (LiveCraft #113).
+- Three more MultiView layouts: **Nine** (3×3), **Twelve** (3×4) and **Big Output**, a large Output with Preview and six inputs around it (LiveCraft #108).
+- Settings that cannot be saved (a full disk, a folder without write access) now say so for 30 seconds instead of failing silently, and a line script whose Cut, Fade or Overlay step fails stops and says why, as its Preview step already did (from LiveCraft's code audit).
 - Recordings can be set by **quality** instead of bitrate (Recording Setup → Video rate → Quality, a 1 to 100 slider, 70 by default) for H.264 and HEVC files. The encoder spends few bits on still scenes and more on busy ones. It works through Media Foundation, including the graphics card's encoder, and through FFmpeg (x264, x265, NVENC, AMD AMF, Quick Sync); an encoder that rejects it keeps the bit rate. Checked by `cargo test recording_quality_changes -- --ignored` (a feature from LiveCraft).
 - **Deinterlacing** reaches SRT inputs: the Decoders setting (BWDIF, YADIF) now also applies when an SRT input connects, and BWDIF is the default for new settings. Only pictures flagged as interlaced are changed.
 - Scripts can be written in **Rhai**: start the script in Settings → Scripting with `// rhai` to read the desk (`program()`, `preview()`, `recording()`, `streaming()`, `input_name(n)`) and decide, with `cut()`, `fade(ms)`, `preview(n)`, `overlay(n)`, `sleep(ms)` and `command("Name", args)`. A script cannot reach files, the network or other programs, **Stop script** ends it even in a loop, and a script with a mistake is refused with its line and column. The line format is unchanged.

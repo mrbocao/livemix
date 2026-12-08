@@ -114,16 +114,22 @@ impl State {
                             switcher.notice(&error);
                         }
                     }
-                    Step::Cut => {
-                        let _ = switcher.perform_action("Cut", 0.0);
-                        state.waiting_for_transition = switcher.trans.is_some();
-                    }
-                    Step::Fade(ms) => {
-                        let _ = switcher.perform_action(&format!("Fade {ms}"), 0.0);
-                        state.waiting_for_transition = switcher.trans.is_some();
-                    }
-                    Step::Overlay(channel) => {
-                        let _ = switcher.perform_action(&format!("Overlay {channel}"), 0.0);
+                    // A step that fails stops the script and says why, as the Preview step does: a
+                    // script that carried on silently ran its later steps on the wrong picture.
+                    Step::Cut | Step::Fade(_) | Step::Overlay(_) => {
+                        let command = match step {
+                            Step::Cut => "Cut".to_owned(),
+                            Step::Fade(ms) => format!("Fade {ms}"),
+                            Step::Overlay(channel) => format!("Overlay {channel}"),
+                            _ => unreachable!(),
+                        };
+                        match switcher.perform_action(&command, 0.0) {
+                            Ok(_) => state.waiting_for_transition = !matches!(step, Step::Overlay(_)) && switcher.trans.is_some(),
+                            Err(error) => {
+                                state.stop();
+                                switcher.notice(&format!("Script stopped at {command}: {error}"));
+                            }
+                        }
                     }
                     Step::Wait(ms) => state.until = Some(now + Duration::from_millis(u64::from(ms))),
                 }

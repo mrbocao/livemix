@@ -553,6 +553,8 @@ pub struct Input {
     pub picture_seq: u64,
     pub picture_at: Option<std::time::Instant>,
     pub stale_secs: f32,
+    /// Folder of a presentation's slide pictures while it is shown (runtime, never saved).
+    pub slide_folder: Option<String>,
     /// CLAP effect plug-ins on this input, in the order the sound goes through them.
     pub plugins: Vec<crate::clap::PluginSlot>,
     /// The video call a Web Browser input shows, with the room and links to give to guests.
@@ -736,6 +738,7 @@ impl Input {
             picture_seq: 0,
             picture_at: None,
             stale_secs: 0.0,
+            slide_folder: None,
             plugins: Vec::new(),
             call: None,
             audio_channels: 0,
@@ -1019,6 +1022,9 @@ pub const MAX_DURATION_MS: u32 = 10000;
 const INVALID_DURATION_MS: u32 = 500;
 
 /// mr::zzy: frames-based step on the 0–255 scale.
+/// A settings save that failed, waiting to be shown on the next tick.
+static SETTINGS_SAVE_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 pub fn step_for(ms: u32) -> f32 {
     let frames = (ms as f32 * output_fps() / 1000.0).round();
     if frames <= 0.0 {
@@ -1430,7 +1436,7 @@ impl Default for OutputRoute {
 
 /// The original's enum MultiViewLayout (token 0x0200105c), in its order:
 /// Pro (= 0, the config default), Standard, Quad, Sixteen, One.
-pub const MV_LAYOUTS: [&str; 5] = ["Pro", "Standard", "Quad", "Sixteen", "One"];
+pub const MV_LAYOUTS: [&str; 8] = ["Pro", "Standard", "Quad", "Sixteen", "One", "Nine", "Big Output", "Twelve"];
 
 /// MultiView frame the original lays out in (output format 1080i59.94).
 const MV_W: i32 = 1920;
@@ -1515,6 +1521,21 @@ pub fn mv_layout_boxes(layout: u8) -> Vec<([f32; 4], u32)> {
         }
         2 => grid(2, 2, 4),
         3 => grid(4, 4, 16),
+        // Nine: 3×3, Preview and Output then seven inputs.
+        5 => grid(3, 3, 9),
+        // Big Output: the Output over three columns and rows of a 4×4 grid, Preview at its right,
+        // then six inputs down the right side and along the bottom.
+        6 => {
+            let ((sw, sh), b, pitch, left, _, _) = mv_sizes(4, 4);
+            let gap = pitch - sw;
+            let mut v = vec![(norm(left, 0, 3 * sw + 2 * gap, 3 * sh + 2 * b), SRC_OUTPUT),
+                (norm(left + 3 * pitch, 0, sw, sh), SRC_PREVIEW)];
+            for row in 1..3 { v.push((norm(left + 3 * pitch, row * (sh + b), sw, sh), MV_AUTO)); }
+            for column in 0..4 { v.push((norm(left + column * pitch, 3 * (sh + b), sw, sh), MV_AUTO)); }
+            v
+        }
+        // Twelve: 4 columns of 3 rows, Preview and Output then ten inputs.
+        7 => grid(3, 4, 12),
         _ => {
             let ((sw, sh), _, pitch, left, _, _) = mv_sizes(1, 1);
             let _ = pitch;
@@ -1528,7 +1549,9 @@ pub fn mv_title_height(layout: u8) -> f32 {
     let (rows, cols) = match layout {
         0 | 1 => (3, 4),
         2 => (2, 2),
-        3 => (4, 4),
+        3 | 6 => (4, 4),
+        5 => (3, 3),
+        7 => (3, 4),
         _ => (1, 1),
     };
     mv_sizes(rows, cols).1 as f32 / MV_H as f32
@@ -2046,7 +2069,13 @@ impl Switcher {
 
     /// Saves the Settings window options (key=value lines).
     pub fn save_settings(&self) {
-        let _ = crate::preset::write_file(&Self::settings_path(), self.settings_text().as_bytes());
+        // Settings are saved from places that only read the desk, so a failure is kept here and
+        // shown on the next tick instead of being lost: an operator must know the change did not stick.
+        if let Err(error) = crate::preset::write_file(&Self::settings_path(), self.settings_text().as_bytes()) {
+            if let Ok(mut pending) = SETTINGS_SAVE_ERROR.lock() {
+                *pending = Some(format!("Settings could not be saved to {}: {error}", Self::settings_path().display()));
+            }
+        }
     }
 
     fn settings_text(&self) -> String {
@@ -3402,6 +3431,9 @@ impl Switcher {
 
     pub fn tick(&mut self, t: f64, dt: f32) {
         self.now = t;
+        if let Some(error) = SETTINGS_SAVE_ERROR.lock().ok().and_then(|mut pending| pending.take()) {
+            self.alert(&error);
+        }
         if !self.notice.is_empty() && t > self.notice_until {
             self.notice.clear();
         }
@@ -4832,6 +4864,25 @@ mod tests {
         assert_eq!(mv_layout_boxes(2).iter().map(|b| b.1).collect::<Vec<_>>(), vec![SRC_PREVIEW, SRC_OUTPUT, MV_AUTO, MV_AUTO]);
         assert_eq!(mv_layout_boxes(3).len(), 16);
         assert_eq!(mv_layout_boxes(4).len(), 1);
+        // The added layouts: every box inside the frame with its name strip, none overlapping,
+        // one Output each.
+        for (layout, count) in [(5u8, 9usize), (6, 8), (7, 12)] {
+            let boxes = mv_layout_boxes(layout);
+            assert_eq!(boxes.len(), count, "{}", MV_LAYOUTS[layout as usize]);
+            assert_eq!(boxes.iter().filter(|b| b.1 == SRC_OUTPUT).count(), 1);
+            let th = mv_title_height(layout);
+            for (k, (r, _)) in boxes.iter().enumerate() {
+                assert!(r[0] >= 0.0 && r[0] + r[2] <= 1.0 + 1e-6 && r[1] + r[3] + th <= 1.0 + 1e-6, "{layout}: {r:?}");
+                for (other, _) in &boxes[k + 1..] {
+                    let apart = r[0] + r[2] <= other[0] + 1e-6 || other[0] + other[2] <= r[0] + 1e-6
+                        || r[1] + r[3] + th <= other[1] + 1e-6 || other[1] + other[3] + th <= r[1] + 1e-6;
+                    assert!(apart, "layout {layout}: {r:?} overlaps {other:?}");
+                }
+            }
+        }
+        // Big Output: the Output is three boxes wide.
+        let big = mv_layout_boxes(6);
+        assert!(big[0].0[2] > big[1].0[2] * 2.9);
     }
 
     #[test]

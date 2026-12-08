@@ -628,6 +628,9 @@ impl App {
                         }
                     }
                     inp.status = sh.status.lock().map(|x| x.clone()).unwrap_or_default();
+                    if matches!(inp.kind, Kind::Presentation { .. }) {
+                        inp.slide_folder = sh.slide_folder.try_lock().ok().and_then(|folder| folder.clone());
+                    }
                     if let Ok(decoder) = sh.decoder.try_lock() {
                         if inp.decoder != *decoder { inp.decoder.clone_from(&decoder); }
                     }

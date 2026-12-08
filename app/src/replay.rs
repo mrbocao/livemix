@@ -10,6 +10,15 @@ const MANIFEST: &str = "livemix-replay.json";
 pub const SEGMENT_MS: u64 = 4_000;
 
 pub(crate) fn fragmented_mp4(path: &str) -> bool { path.ends_with(".fmp4.mp4") }
+
+/// Limit of the per-angle sync offset, either way.
+pub const MAX_ANGLE_OFFSET_MS: i32 = 2_000;
+
+/// Session time of the recorded picture shown at `time` for an angle delayed by `offset_ms`.
+pub fn shifted(time: u64, offset_ms: i32) -> u64 {
+    let offset = i64::from(offset_ms.clamp(-MAX_ANGLE_OFFSET_MS, MAX_ANGLE_OFFSET_MS));
+    (time as i64).saturating_sub(offset).max(0) as u64
+}
 const STORAGE_DIR: &str = "LiveMix Replay";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -36,13 +45,16 @@ pub struct Setup {
     /// Record camera angles from their capture threads instead of composing and reading
     /// them back from the GPU. Off in older sessions.
     pub direct_capture: bool,
+    /// Per-camera delay in milliseconds. A positive value shows that angle later, to line up
+    /// a camera whose picture arrives ahead of the others.
+    pub angle_offsets_ms: [i32; 8],
 }
 
 impl Default for Setup {
     fn default() -> Self {
         Self { folder: String::new(), camera_folders: Default::default(), compressed_omt: false, fragmented_mp4: false, hardware_encoding: false, size: None, fps: None, mbps: 25, codec: "h264".into(),
             audio: 0, buffer_seconds: 120, delete_old: true, transition_ms: 0, match_speed: false,
-            show_live_sources: false, advanced: false, play_to_program: false, resume_on_speed: false, direct_capture: false }
+            show_live_sources: false, advanced: false, play_to_program: false, resume_on_speed: false, direct_capture: false, angle_offsets_ms: [0; 8] }
     }
 }
 
@@ -642,6 +654,18 @@ mod skipped_frame_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delayed_angle_reads_earlier_pictures_within_limits() {
+        assert_eq!(shifted(10_000, 0), 10_000);
+        assert_eq!(shifted(10_000, 120), 9_880);
+        assert_eq!(shifted(10_000, -80), 10_080);
+        assert_eq!(shifted(50, 120), 0);
+        assert_eq!(shifted(10_000, 9_999), 10_000 - MAX_ANGLE_OFFSET_MS as u64);
+        assert_eq!(shifted(shifted(7_000, 300), -300), 7_000);
+        let old: Setup = serde_json::from_str(r#"{"folder":"x"}"#).unwrap();
+        assert_eq!(old.angle_offsets_ms, [0; 8]);
+    }
 
     #[test]
     fn indexed_marks_hold_the_previous_picture_across_asymmetric_drops() {
