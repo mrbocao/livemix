@@ -499,8 +499,8 @@ fn rtmp_loopback(count: usize, hevc: bool, youtube: bool) {
 }
 
 /// Starts the same show six times, each a few milliseconds off the picture ticks, and measures where
-/// the first flash and the first beep land in what a receiver gets. LiveCraft found its lip-sync
-/// was set at random by the moment its output started; this reports the spread here.
+/// the first flash and the first beep land in what a receiver gets. A recorder's lip-sync can be
+/// set at random by the moment its output started; this reports the spread here.
 #[test]
 #[ignore = "requires an FFmpeg build with RTMP listen support"]
 fn stream_lip_sync_does_not_depend_on_when_it_starts() {

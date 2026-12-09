@@ -252,8 +252,8 @@ fn srt_video_loopback() {
     }
 }
 
-/// Where the flash and the beep of a network input land when they were sent together. LiveCraft
-/// found its network inputs played sound 30 to 340 ms off the picture, depending on how the sender
+/// Where the flash and the beep of a network input land when they were sent together. A network input
+/// has been seen playing sound 30 to 340 ms off the picture, depending on how the sender
 /// packed its data; this measures what an SRT input of LiveMix hands to the mixer, over three
 /// fresh connections.
 #[test]
@@ -327,7 +327,7 @@ fn srt_input_keeps_flash_and_beep_together() {
 }
 
 /// Feeds an SRT input for 100 seconds so that its memory can be watched from outside (a reader
-/// of LiveCraft's grew about 20 MB a minute per network input). Run it alone:
+/// that leaked grew about 20 MB a minute per network input). Run it alone:
 /// `cargo test srt_input_runs_for_a_while -- --ignored` and sample the test process.
 #[test]
 #[ignore = "a long run for watching memory from outside; requires FFmpeg with libsrt"]

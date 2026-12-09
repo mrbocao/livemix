@@ -3,7 +3,7 @@
 //! declarations come from the `clap-sys` crate.
 //!
 //! The structure (a library, a main-thread `Plugin`, a sound-thread `Processor`, a scan in a
-//! separate process) follows the CLAP host of LiveCraft, which is MIT licensed
+//! separate process) follows an MIT-licensed CLAP host
 //! (see docs/THIRD-PARTY-MIT.txt). Plug-in editor windows are not hosted: parameters are edited
 //! with sliders in the input's Audio Settings.
 //!

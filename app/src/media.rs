@@ -2017,7 +2017,7 @@ mod tests {
     }
 
     /// The pictures and the sound of a recording start together and end together, with and without a
-    /// capture stall (LiveCraft issues 58 and 60 found 70-120 ms of start offset and ~0.8 s of
+    /// capture stall (an earlier version had 70-120 ms of start offset and ~0.8 s of
     /// drift after a 175 ms stall).
     #[test]
     #[ignore = "requires FFmpeg and FFprobe; the hardware case also needs a D3D11 encoder"]
