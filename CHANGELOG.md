@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.0.1-alpha.4 - 2026-12-09
+
 - **Replay Camera Sync**: Replay Setup → Camera Sync delays each camera from −2000 to +2000 ms against the others, for a camera whose picture arrives early. It applies to frame-by-frame playback, Play to Program and export, and is kept in the session (older sessions read 0). From LiveCraft issue #100.
 - **Peak hold** on every audio meter: the highest recent level stays marked for 1.5 seconds and then falls (LiveCraft #96).
 - **Next slide** in a PowerPoint input's settings shows the slide after the one on air (LiveCraft #113).
